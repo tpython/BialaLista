@@ -444,6 +444,34 @@ Aplikacja utrzymuje aktywne dane lokalne dla **3 ostatnich dni** (dzisiaj, wczor
 **W chmurze (Azure Container Apps):**
 Jeśli skonfigurowano zmienną środowiskową `BLOB_STORAGE_URI`, przetworzone pliki `.bin` oraz `.meta.json` są automatycznie wysyłane do **Azure Blob Storage**. Kolejne uruchomienia lub nowe instancje kontenera pobierają gotowe pliki binarne bezpośrednio z Blob Storage w zaledwie 1–2 sekundy (pomijając czasochłonne pobieranie i rozpakowywanie `.7z` z serwerów MF).
 
+### 6.2. Instalacja i aktualizacja na Debianie (systemd)
+
+`scripts/deploy-linux.sh` publikuje aplikację bezpośrednio z checkoutu, instaluje ją jako usługę `systemd` i nie wymaga Azure Functions ani Dockera. Skrypt instaluje .NET SDK 10 z repozytorium Microsoft na Debianie 12/13 (`amd64` lub `arm64`), tworzy konto systemowe `bialalista` i publikuje każdą wersję w osobnym katalogu pod `/opt/bialalista/releases/`.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+git clone https://github.com/tpython/BialaLista.git
+cd BialaLista
+sudo ./scripts/deploy-linux.sh install
+```
+
+Aby wdrożyć nowszy kod, pobierz go do checkoutu i uruchom aktualizację:
+
+```bash
+git pull --ff-only
+sudo ./scripts/deploy-linux.sh update
+```
+
+Skrypt przełącza dowiązanie `/opt/bialalista/current`, restartuje usługę i czeka na `GET /healthz` z odpowiedzią `200`. Jeśli nowa wersja nie stanie się gotowa w ciągu 15 minut, przywraca poprzedni release. Konfiguracja w `/etc/bialalista/bialalista.env` nie jest nadpisywana podczas aktualizacji; domyślnie Kestrel nasłuchuje lokalnie na `127.0.0.1:8080`, więc publiczny dostęp należy wystawić przez reverse proxy z TLS. Dane pobrane z MF trafiają pod `/var/lib/bialalista/tmp/whitelist_data/` i przetrwają restart systemu.
+
+```bash
+sudo systemctl status bialalista-api
+sudo journalctl -u bialalista-api -f
+```
+
+Po instalacji sprawdź i uzupełnij `/etc/bialalista/bialalista.env`. Można tam ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI` i `TABLE_STORAGE_URI`. Bez Blob/Table Storage aplikacja nadal obsługuje zapytania, ale audyt nie jest trwale zapisywany.
+
 ### Budowanie obrazu Docker lokalnie:
 ```bash
 docker build -t whitelist-api:latest .
