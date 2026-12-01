@@ -175,7 +175,7 @@ public sealed class MfApiProxyServiceTests
     }
 
     [Fact]
-    public async Task TimeoutWhileStreamingBodyAbortsPartialResponse()
+    public async Task TimeoutWhileReadingUpstreamBodyReturnsGatewayTimeoutBeforeStartingResponse()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -193,12 +193,14 @@ public sealed class MfApiProxyServiceTests
         await CreateService(handler, new StubBudget(true), audit, options)
             .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250995"], SearchDate, CancellationToken.None);
 
-        Assert.True(lifetime.Aborted);
-        Assert.Equal(StatusCodes.Status502BadGateway, audit.Entries.Single().StatusCode);
+        Assert.False(lifetime.Aborted);
+        Assert.Equal(StatusCodes.Status504GatewayTimeout, context.Response.StatusCode);
+        Assert.Equal(StatusCodes.Status504GatewayTimeout, audit.Entries.Single().StatusCode);
+        Assert.Contains("MF-TIMEOUT", await ReadBodyAsync(context));
     }
 
     [Fact]
-    public async Task MidStreamFailureAbortsStartedResponse()
+    public async Task UpstreamBodyFailureReturnsBadGatewayBeforeStartingResponse()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -211,10 +213,14 @@ public sealed class MfApiProxyServiceTests
         var lifetime = new TrackingRequestLifetimeFeature();
         context.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
 
-        await CreateService(handler, new StubBudget(true), new RecordingAuditSink())
+        var audit = new RecordingAuditSink();
+        await CreateService(handler, new StubBudget(true), audit)
             .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250995"], SearchDate, CancellationToken.None);
 
-        Assert.True(lifetime.Aborted);
+        Assert.False(lifetime.Aborted);
+        Assert.Equal(StatusCodes.Status502BadGateway, context.Response.StatusCode);
+        Assert.Equal(StatusCodes.Status502BadGateway, audit.Entries.Single().StatusCode);
+        Assert.Contains("MF-UPSTREAM-ERROR", await ReadBodyAsync(context));
     }
 
     [Fact]

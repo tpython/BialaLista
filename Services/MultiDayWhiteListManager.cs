@@ -26,6 +26,7 @@ public sealed record DaySnapshot(
 public sealed class MultiDayWhiteListManager : IDisposable
 {
     private readonly ConcurrentDictionary<string, DaySnapshot> _snapshots = new();
+    private readonly ReaderWriterLockSlim _snapshotLifetimeLock = new(LockRecursionPolicy.NoRecursion);
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IMemoryCache _fallbackCache;
     private readonly AuditLogChannelService _auditChannel;
@@ -55,21 +56,45 @@ public sealed class MultiDayWhiteListManager : IDisposable
     public bool HasDayLoaded(string rawDate) => _snapshots.ContainsKey(rawDate);
 
     public void RegisterOrUpdateDay(string dateIso, string binPath, int iterations, IEnumerable<string> masks)
+        => RegisterOrUpdateDayCore(dateIso, binPath, iterations, masks, expectedHashCount: null);
+
+    internal void RegisterOrUpdateDay(string dateIso, string binPath, int iterations, IEnumerable<string> masks, int expectedHashCount)
+        => RegisterOrUpdateDayCore(dateIso, binPath, iterations, masks, expectedHashCount);
+
+    private void RegisterOrUpdateDayCore(
+        string dateIso,
+        string binPath,
+        int iterations,
+        IEnumerable<string> masks,
+        int? expectedHashCount)
     {
         string rawDate = dateIso.Replace("-", "");
-        var store = new WhiteListBinaryStore(binPath, iterations);
+        if (masks is null)
+            throw new InvalidDataException("Metadane snapshotu nie zawierają listy masek.");
+
         var matcher = new VirtualAccountMaskMatcher(masks);
+        var store = expectedHashCount is int expected
+            ? new WhiteListBinaryStore(binPath, iterations, expected)
+            : new WhiteListBinaryStore(binPath, iterations);
         var newSnapshot = new DaySnapshot(rawDate, store, matcher, binPath);
 
-        _snapshots.AddOrUpdate(rawDate, newSnapshot, (key, oldSnapshot) =>
+        _snapshotLifetimeLock.EnterWriteLock();
+        try
         {
-            Task.Run(async () =>
+            if (_snapshots.TryGetValue(rawDate, out DaySnapshot? oldSnapshot))
             {
-                await Task.Delay(5000);
+                _snapshots[rawDate] = newSnapshot;
                 oldSnapshot.Dispose();
-            });
-            return newSnapshot;
-        });
+            }
+            else
+            {
+                _snapshots[rawDate] = newSnapshot;
+            }
+        }
+        finally
+        {
+            _snapshotLifetimeLock.ExitWriteLock();
+        }
     }
 
     public void EnforceRetentionPolicy(DateTime currentPolishDate)
@@ -81,22 +106,30 @@ public sealed class MultiDayWhiteListManager : IDisposable
             currentPolishDate.AddDays(-2).ToString("yyyyMMdd")
         };
 
-        foreach (var key in _snapshots.Keys)
+        _snapshotLifetimeLock.EnterWriteLock();
+        try
         {
-            if (!allowedDates.Contains(key) && _snapshots.TryRemove(key, out var oldSnapshot))
+            foreach (var key in _snapshots.Keys)
             {
-                oldSnapshot.Dispose();
-                try
+                if (!allowedDates.Contains(key) && _snapshots.TryRemove(key, out var oldSnapshot))
                 {
-                    if (File.Exists(oldSnapshot.BinaryFilePath))
-                        File.Delete(oldSnapshot.BinaryFilePath);
+                    oldSnapshot.Dispose();
+                    try
+                    {
+                        if (File.Exists(oldSnapshot.BinaryFilePath))
+                            File.Delete(oldSnapshot.BinaryFilePath);
 
-                    string metaPath = Path.ChangeExtension(oldSnapshot.BinaryFilePath, ".meta.json");
-                    if (File.Exists(metaPath))
-                        File.Delete(metaPath);
+                        string metaPath = Path.ChangeExtension(oldSnapshot.BinaryFilePath, ".meta.json");
+                        if (File.Exists(metaPath))
+                            File.Delete(metaPath);
+                    }
+                    catch { }
                 }
-                catch { }
             }
+        }
+        finally
+        {
+            _snapshotLifetimeLock.ExitWriteLock();
         }
     }
 
@@ -109,64 +142,10 @@ public sealed class MultiDayWhiteListManager : IDisposable
         bool fallbackToNipOnly = false)
     {
         string rawDate = dateIso.Replace("-", "");
-        // Plik płaski MF zawiera skróty dla NIP z rachunkiem (Data + NIP + NRB) i bez rachunku (Data + NIP).
-        // Zapytania dla numeru REGON nie mogą być sprawdzane w pliku płaskim i trafiają bezpośrednio do Fallbacku MF API.
-        if (idType.Equals("nip", StringComparison.OrdinalIgnoreCase) && _snapshots.TryGetValue(rawDate, out DaySnapshot? snapshot))
-        {
-            try
-            {
-                UInt128 hash = WhiteListHasher.ComputeTruncatedHash(rawDate, identifier, bankAccount, snapshot.BinaryStore.Iterations);
-                bool accountMatched = snapshot.BinaryStore.ContainsHash(hash);
-                if (!accountMatched)
-                    accountMatched = snapshot.MaskMatcher.TryMatchAnyMask(rawDate, identifier, bankAccount, snapshot.BinaryStore);
-
-                bool nipOnlyMatched = false;
-                if (!accountMatched && fallbackToNipOnly)
-                {
-                    UInt128 nipOnlyHash = WhiteListHasher.ComputeTruncatedHash(
-                        rawDate, identifier, ReadOnlySpan<char>.Empty, snapshot.BinaryStore.Iterations);
-                    nipOnlyMatched = snapshot.BinaryStore.ContainsHash(nipOnlyHash);
-                }
-
-                string assignedStr = accountMatched ? "TAK" : "NIE";
-                string lookupMatch = accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE";
-                string reqId = Guid.NewGuid().ToString("N")[..18];
-
-                DateTime nowInPoland = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _polandTz);
-                string reqDateFormatted = nowInPoland.ToString("dd-MM-yyyy HH:mm:ss");
-
-                _auditChannel.Enqueue(new AuditLogEntry(
-                    reqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN"));
-
-                if (fallbackToNipOnly)
-                {
-                    return Results.Ok(new
-                    {
-                        result = new
-                        {
-                            accountAssigned = assignedStr,
-                            requestDateTime = reqDateFormatted,
-                            requestId = reqId,
-                            lookupMatch
-                        }
-                    });
-                }
-
-                return Results.Ok(new
-                {
-                    result = new
-                    {
-                        accountAssigned = assignedStr,
-                        requestDateTime = reqDateFormatted,
-                        requestId = reqId
-                    }
-                });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Błąd odczytu lokalnego dla {Date}. Przełączam na Fallback MF.", dateIso);
-            }
-        }
+        IResult? localResult = TryCheckLocalSnapshot(
+            rawDate, dateIso, identifier, bankAccount, idType, fallbackToNipOnly);
+        if (localResult is not null)
+            return localResult;
 
         // Fallback do oficjalnego API MF z buforowaniem w IMemoryCache
         string cacheKey = $"fb:{idType}:{identifier}:{bankAccount}:{rawDate}";
@@ -177,9 +156,8 @@ public sealed class MultiDayWhiteListManager : IDisposable
             string auditReqId = Guid.NewGuid().ToString("N");
 
             // Każde sprawdzenie - nawet z cache - musi trafić do audytu z oznaczeniem fallbacku
-            _auditChannel.Enqueue(new AuditLogEntry(
-                auditReqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "MF_FALLBACK",
-                MfRequestId: cachedMfReqId));
+            EnqueueFallbackCheckAudit(auditReqId, dateIso, identifier, bankAccount, assignedStr,
+                StatusCodes.Status200OK, cachedMfReqId);
 
             return Results.Content(cachedJson, "application/json", statusCode: 200);
         }
@@ -188,12 +166,14 @@ public sealed class MultiDayWhiteListManager : IDisposable
         using var requestTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         requestTimeoutCts.CancelAfter(_requestTimeout);
         CancellationToken requestCt = requestTimeoutCts.Token;
-        var client = _httpClientFactory.CreateClient("MfApi");
-        DateOnly serviceDay = _mfApiRequestBudget.GetServiceDay();
+        string fallbackRequestId = Guid.NewGuid().ToString("N");
         try
         {
+            var client = _httpClientFactory.CreateClient("MfApi");
+            DateOnly serviceDay = _mfApiRequestBudget.GetServiceDay();
             if (!await _mfApiRequestBudget.TryAcquireAsync(MfApiRequestCategory.Check, serviceDay, requestCt))
             {
+                EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status429TooManyRequests, null);
                 return Results.Json(new
                 {
                     code = "MF-API-QUOTA",
@@ -235,6 +215,8 @@ public sealed class MultiDayWhiteListManager : IDisposable
                 if (!IsValidCheckSuccessResponse(document.RootElement, accountAssigned))
                 {
                     _logger.LogWarning("Oficjalne API MF zwróciło JSON o niezgodnym schemacie check: {Url}", url);
+                    EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, accountAssigned,
+                        StatusCodes.Status502BadGateway, mfRequestId);
                     return Results.Json(new
                     {
                         code = "WL-500",
@@ -242,24 +224,22 @@ public sealed class MultiDayWhiteListManager : IDisposable
                     }, statusCode: StatusCodes.Status502BadGateway);
                 }
 
-                string auditReqId = Guid.NewGuid().ToString("N");
-
                 _fallbackCache.Set(cacheKey, content, new MemoryCacheEntryOptions
                 {
                     AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6),
                     Size = Math.Max(1, content.Length * sizeof(char))
                 });
 
-                _auditChannel.Enqueue(new AuditLogEntry(
-                    auditReqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, accountAssigned, "MF_FALLBACK",
-                    MfRequestId: mfRequestId));
             }
 
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, accountAssigned,
+                (int)response.StatusCode, mfRequestId);
             return Results.Content(content, "application/json", statusCode: (int)response.StatusCode);
         }
         catch (MfApiRequestBudgetUnavailableException ex)
         {
             _logger.LogError(ex, "Współdzielony licznik limitu API MF jest niedostępny.");
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status503ServiceUnavailable, null);
             return Results.Json(new
             {
                 code = "MF-QUOTA-UNAVAILABLE",
@@ -269,6 +249,7 @@ public sealed class MultiDayWhiteListManager : IDisposable
         catch (Exception ex) when (ex is MfApiResponseTooLargeException or JsonException or InvalidDataException)
         {
             _logger.LogWarning(ex, "Odpowiedź check z API MF jest niepoprawna lub przekracza dozwolony rozmiar ({Url}).", url);
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
             return Results.Json(new
             {
                 code = "WL-500",
@@ -277,11 +258,13 @@ public sealed class MultiDayWhiteListManager : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", 499, null);
             throw;
         }
         catch (OperationCanceledException) when (requestTimeoutCts.IsCancellationRequested)
         {
             _logger.LogWarning("Przekroczono limit czasu zapytania do API MF ({Url}).", url);
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status504GatewayTimeout, null);
             return Results.Json(new
             {
                 code = "MF-TIMEOUT",
@@ -291,6 +274,7 @@ public sealed class MultiDayWhiteListManager : IDisposable
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Połączenie z API MF zostało anulowane przed upływem skonfigurowanego limitu czasu ({Url}).", url);
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
             return Results.Json(new
             {
                 code = "WL-500",
@@ -300,6 +284,7 @@ public sealed class MultiDayWhiteListManager : IDisposable
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Błąd komunikacji z oficjalnym API MF ({Url}).", url);
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
             return Results.Json(new
             {
                 code = "WL-500",
@@ -314,6 +299,28 @@ public sealed class MultiDayWhiteListManager : IDisposable
             && root.TryGetProperty("result", out JsonElement result)
             && result.ValueKind == JsonValueKind.Object
             && (accountAssigned.Equals("TAK", StringComparison.Ordinal) || accountAssigned.Equals("NIE", StringComparison.Ordinal));
+    }
+
+    private void EnqueueFallbackCheckAudit(
+        string requestId,
+        string dateIso,
+        string identifier,
+        string bankAccount,
+        string accountAssigned,
+        int statusCode,
+        string? mfRequestId)
+    {
+        _auditChannel.Enqueue(new AuditLogEntry(
+            requestId,
+            DateTime.UtcNow.ToString("o"),
+            dateIso,
+            identifier,
+            bankAccount,
+            accountAssigned,
+            "MF_FALLBACK",
+            "CHECK",
+            statusCode,
+            mfRequestId));
     }
 
     private static (string RequestId, string AccountAssigned, string RequestDateTime) ParseMfResponse(JsonElement root)
@@ -336,7 +343,92 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
     public void Dispose()
     {
-        foreach (var s in _snapshots.Values) s.Dispose();
-        _snapshots.Clear();
+        _snapshotLifetimeLock.EnterWriteLock();
+        try
+        {
+            foreach (var snapshot in _snapshots.Values)
+                snapshot.Dispose();
+            _snapshots.Clear();
+        }
+        finally
+        {
+            _snapshotLifetimeLock.ExitWriteLock();
+        }
+        _snapshotLifetimeLock.Dispose();
+    }
+
+    private IResult? TryCheckLocalSnapshot(
+        string rawDate,
+        string dateIso,
+        string identifier,
+        string bankAccount,
+        string idType,
+        bool fallbackToNipOnly)
+    {
+        _snapshotLifetimeLock.EnterReadLock();
+        try
+        {
+            // Plik płaski MF zawiera skróty dla NIP z rachunkiem (Data + NIP + NRB) i bez rachunku (Data + NIP).
+            // Zapytania dla numeru REGON trafiają bezpośrednio do Fallbacku MF API.
+            if (!idType.Equals("nip", StringComparison.OrdinalIgnoreCase)
+                || !_snapshots.TryGetValue(rawDate, out DaySnapshot? snapshot))
+                return null;
+
+            UInt128 hash = WhiteListHasher.ComputeTruncatedHash(rawDate, identifier, bankAccount, snapshot.BinaryStore.Iterations);
+            bool accountMatched = snapshot.BinaryStore.ContainsHash(hash);
+            if (!accountMatched)
+                accountMatched = snapshot.MaskMatcher.TryMatchAnyMask(rawDate, identifier, bankAccount, snapshot.BinaryStore);
+
+            bool nipOnlyMatched = false;
+            if (!accountMatched && fallbackToNipOnly)
+            {
+                UInt128 nipOnlyHash = WhiteListHasher.ComputeTruncatedHash(
+                    rawDate, identifier, ReadOnlySpan<char>.Empty, snapshot.BinaryStore.Iterations);
+                nipOnlyMatched = snapshot.BinaryStore.ContainsHash(nipOnlyHash);
+            }
+
+            string assignedStr = accountMatched ? "TAK" : "NIE";
+            string lookupMatch = accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE";
+            string reqId = Guid.NewGuid().ToString("N")[..18];
+
+            DateTime nowInPoland = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _polandTz);
+            string reqDateFormatted = nowInPoland.ToString("dd-MM-yyyy HH:mm:ss");
+
+            _auditChannel.Enqueue(new AuditLogEntry(
+                reqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN"));
+
+            if (fallbackToNipOnly)
+            {
+                return Results.Ok(new
+                {
+                    result = new
+                    {
+                        accountAssigned = assignedStr,
+                        requestDateTime = reqDateFormatted,
+                        requestId = reqId,
+                        lookupMatch
+                    }
+                });
+            }
+
+            return Results.Ok(new
+            {
+                result = new
+                {
+                    accountAssigned = assignedStr,
+                    requestDateTime = reqDateFormatted,
+                    requestId = reqId
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Błąd odczytu lokalnego dla {Date}. Przełączam na Fallback MF.", dateIso);
+            return null;
+        }
+        finally
+        {
+            _snapshotLifetimeLock.ExitReadLock();
+        }
     }
 }

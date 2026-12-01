@@ -3,14 +3,20 @@ namespace WhiteListApi.Storage;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 public sealed class ParsedFlatFileMetadata
 {
     public int Iterations { get; set; } = 5000;
     public string GenerationDate { get; set; } = string.Empty;
+    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
     public List<string> Masks { get; } = [];
     public int TotalHashesCount { get; set; }
+    /// <summary>SHA-512 checksum of the generated sorted binary hash file, stored in hexadecimal form.</summary>
+    public string BinarySha512 { get; set; } = string.Empty;
+    internal byte[]? SourceSha512 { get; set; }
 }
 
 public static class FlatFileStreamParser
@@ -20,6 +26,7 @@ public static class FlatFileStreamParser
         var metadata = new ParsedFlatFileMetadata();
         var hashes = new List<UInt128>(capacity: 6_500_000);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        using var sourceHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
         int bytesInBuffer = 0;
         var state = new JsonReaderState(new JsonReaderOptions { AllowTrailingCommas = true });
         string? currentProperty = null;
@@ -30,6 +37,8 @@ public static class FlatFileStreamParser
             while (true)
             {
                 int bytesRead = await jsonStream.ReadAsync(buffer.AsMemory(bytesInBuffer, buffer.Length - bytesInBuffer), ct);
+                if (bytesRead > 0)
+                    sourceHasher.AppendData(buffer.AsSpan(bytesInBuffer, bytesRead));
                 bytesInBuffer += bytesRead;
                 bool isFinalBlock = bytesRead == 0;
 
@@ -77,8 +86,12 @@ public static class FlatFileStreamParser
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
 
+        metadata.SourceSha512 = sourceHasher.GetHashAndReset();
         Span<UInt128> span = CollectionsMarshal.AsSpan(hashes);
         span.Sort();
+        Span<byte> binaryDigest = stackalloc byte[64];
+        SHA512.HashData(MemoryMarshal.AsBytes(span), binaryDigest);
+        metadata.BinarySha512 = Convert.ToHexString(binaryDigest);
         using (var fs = new FileStream(outputBinaryPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
         {
             fs.Write(MemoryMarshal.AsBytes(span));

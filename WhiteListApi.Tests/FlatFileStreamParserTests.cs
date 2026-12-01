@@ -1,6 +1,7 @@
 namespace WhiteListApi.Tests;
 
 using System.Text;
+using System.Security.Cryptography;
 using WhiteListApi.Storage;
 using Xunit;
 
@@ -41,6 +42,10 @@ public class FlatFileStreamParserTests
             // Sprawdzamy czy plik binarny ma dokładnie 32 bajty (2 hashe po 16 bajtów)
             var fileInfo = new FileInfo(tempBin);
             Assert.Equal(32, fileInfo.Length);
+            Assert.Equal(Convert.ToHexString(SHA512.HashData(Encoding.UTF8.GetBytes(json))),
+                Convert.ToHexString(metadata.SourceSha512!));
+            Assert.Equal(Convert.ToHexString(SHA512.HashData(await File.ReadAllBytesAsync(tempBin))),
+                metadata.BinarySha512);
 
             using var store = new WhiteListBinaryStore(tempBin, metadata.Iterations);
             Assert.Equal(2, store.ElementsCount);

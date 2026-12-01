@@ -11,7 +11,7 @@ using WhiteListApi.Storage;
 public sealed class WhiteListSyncBackgroundService : BackgroundService
 {
     private static readonly TimeSpan LocalArtifactMaxAge = TimeSpan.FromDays(5);
-    private static readonly string[] LocalArtifactSuffixes = [".meta.json", ".7z.tmp", ".bin.tmp", ".bin"];
+    private static readonly string[] LocalArtifactSuffixes = [".meta.json", ".blob-pending", ".7z.tmp", ".bin.tmp", ".bin"];
 
     private readonly MultiDayWhiteListManager _manager;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -70,7 +70,12 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         {
             string dateIso = nowPl.AddDays(-i).ToString("yyyy-MM-dd");
             string rawDate = dateIso.Replace("-", "");
-            if (_manager.HasDayLoaded(rawDate)) continue;
+            if (_manager.HasDayLoaded(rawDate))
+            {
+                if (!await TryCompletePendingBlobUploadAsync(rawDate, ct))
+                    allOk = false;
+                continue;
+            }
 
             bool loaded = await TryLoadDayAsync(dateIso, rawDate, ct);
             if (!loaded) allOk = false;
@@ -138,6 +143,7 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
     {
         string finalBinPath = Path.Combine(_dataDir, $"{rawDate}.bin");
         string localMetaPath = Path.Combine(_dataDir, $"{rawDate}.meta.json");
+        string pendingBlobPath = Path.Combine(_dataDir, $"{rawDate}.blob-pending");
         string temp7z = Path.Combine(_dataDir, $"{rawDate}.7z.tmp");
         string tempBin = Path.Combine(_dataDir, $"{rawDate}.bin.tmp");
 
@@ -145,64 +151,125 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         {
             if (File.Exists(finalBinPath) && File.Exists(localMetaPath))
             {
+                ParsedFlatFileMetadata? localMeta = null;
                 try
                 {
                     string metaJson = await File.ReadAllTextAsync(localMetaPath, ct);
-                    var localMeta = System.Text.Json.JsonSerializer.Deserialize<ParsedFlatFileMetadata>(metaJson);
-                    if (localMeta is not null)
+                    localMeta = System.Text.Json.JsonSerializer.Deserialize<ParsedFlatFileMetadata>(metaJson)
+                        ?? throw new InvalidDataException("Lokalne metadane snapshotu są puste.");
+                    FlatFileMetadataValidator.Validate(localMeta);
+                    await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalBinPath, localMeta.BinarySha512, ct);
+                    using var validationStore = new WhiteListBinaryStore(finalBinPath, localMeta.Iterations, localMeta.TotalHashesCount);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    localMeta = null;
+                    _logger.LogWarning(ex, "Błąd odczytu lokalnego pliku meta dla {Date}.", dateIso);
+                }
+
+                if (localMeta is not null)
+                {
+                    string? pendingState = _blobContainer is not null && File.Exists(pendingBlobPath)
+                        ? await File.ReadAllTextAsync(pendingBlobPath, ct)
+                        : null;
+                    if (pendingState is null || pendingState == "ready")
                     {
-                        _manager.RegisterOrUpdateDay(dateIso, finalBinPath, localMeta.Iterations, localMeta.Masks);
+                        _manager.RegisterOrUpdateDay(
+                            dateIso, finalBinPath, localMeta.Iterations, localMeta.Masks, localMeta.TotalHashesCount);
+                        if (pendingState == "ready")
+                            return await TryCompletePendingBlobUploadAsync(rawDate, ct);
                         return true;
                     }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Błąd odczytu lokalnego pliku meta dla {Date}.", dateIso);
+
+                    _logger.LogWarning("Lokalny snapshot dnia {Date} był w trakcie zapisu; pobieram go ponownie z MF.", dateIso);
                 }
             }
 
-            if (_blobContainer is not null)
+            if (_blobContainer is not null && !File.Exists(pendingBlobPath))
             {
-                var binBlob = _blobContainer.GetBlobClient($"{rawDate}.bin");
-                var metaBlob = _blobContainer.GetBlobClient($"{rawDate}.meta.json");
-                if (await binBlob.ExistsAsync(ct) && await metaBlob.ExistsAsync(ct))
+                try
                 {
-                    await binBlob.DownloadToAsync(finalBinPath, ct);
-                    var metaDownload = await metaBlob.DownloadContentAsync(ct);
-                    var meta = metaDownload.Value.Content.ToObjectFromJson<ParsedFlatFileMetadata>()!;
-                    await File.WriteAllTextAsync(localMetaPath, metaDownload.Value.Content.ToString(), ct);
-                    _manager.RegisterOrUpdateDay(dateIso, finalBinPath, meta.Iterations, meta.Masks);
-                    return true;
+                    var binBlob = _blobContainer.GetBlobClient($"{rawDate}.bin");
+                    var metaBlob = _blobContainer.GetBlobClient($"{rawDate}.meta.json");
+                    if (await binBlob.ExistsAsync(ct) && await metaBlob.ExistsAsync(ct))
+                    {
+                        try
+                        {
+                            await binBlob.DownloadToAsync(finalBinPath, ct);
+                            var metaDownload = await metaBlob.DownloadContentAsync(ct);
+                            var meta = metaDownload.Value.Content.ToObjectFromJson<ParsedFlatFileMetadata>();
+                            if (meta is null)
+                                throw new InvalidDataException("Metadane snapshotu w Blob Storage są puste.");
+
+                            FlatFileMetadataValidator.Validate(meta);
+                            await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalBinPath, meta.BinarySha512, ct);
+                            using (var validationStore = new WhiteListBinaryStore(finalBinPath, meta.Iterations, meta.TotalHashesCount)) { }
+                            await File.WriteAllTextAsync(localMetaPath, metaDownload.Value.Content.ToString(), ct);
+                            _manager.RegisterOrUpdateDay(dateIso, finalBinPath, meta.Iterations, meta.Masks, meta.TotalHashesCount);
+                            return true;
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
+                        {
+                            _logger.LogWarning(ex, "Odrzucono niekompletny snapshot dnia {Date} z Blob Storage; pobieram plik źródłowy MF.", dateIso);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Timeout podczas odczytu snapshotu {Date} z Blob Storage; próbuję pobrać go z MF.", dateIso);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Nie można odczytać snapshotu {Date} z Blob Storage; próbuję pobrać go z MF.", dateIso);
                 }
             }
 
             var client = _httpClientFactory.CreateClient("MfFlatFile");
             string flatFileUrl = "https://plikplaski.mf.gov.pl/pliki/" + rawDate + ".7z";
-            using var resp = await client.GetAsync(flatFileUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!resp.IsSuccessStatusCode) return false;
-
-            await using (var fs = new FileStream(temp7z, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
-                await resp.Content.CopyToAsync(fs, ct);
+            if (!await DownloadFlatFileArchiveAsync(client, flatFileUrl, temp7z, ct))
+            {
+                _logger.LogWarning("Nie udało się pobrać archiwum MF dla dnia {Date} przed upływem limitu czasu.", dateIso);
+                return false;
+            }
 
             ParsedFlatFileMetadata newMeta;
             using (var archive = ArchiveFactory.OpenArchive(temp7z))
             {
-                var entry = archive.Entries.FirstOrDefault(e => !e.IsDirectory && (e.Key?.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ?? false))
+                var entries = archive.Entries.Where(e => !e.IsDirectory).ToArray();
+                var entry = entries.FirstOrDefault(e => e.Key?.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ?? false)
                     ?? throw new InvalidOperationException($"Nie odnaleziono pliku JSON w archiwum {temp7z}.");
-                await using var stream = entry.OpenEntryStream();
-                newMeta = await FlatFileStreamParser.ParseAndConvertAsync(stream, tempBin, ct);
+                string jsonEntryKey = entry.Key
+                    ?? throw new InvalidDataException("Wpis JSON w archiwum MF nie ma nazwy.");
+                var checksumEntry = entries.FirstOrDefault(e => string.Equals(
+                    e.Key, jsonEntryKey + ".sha512sum", StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidDataException("Archiwum MF nie zawiera sumy kontrolnej pliku JSON.");
+
+                await using (var jsonStream = entry.OpenEntryStream())
+                    newMeta = await FlatFileStreamParser.ParseAndConvertAsync(jsonStream, tempBin, ct);
+                await using var checksumStream = checksumEntry.OpenEntryStream();
+                await FlatFileChecksumValidator.VerifyArchiveChecksumAsync(
+                    checksumStream,
+                    Path.GetFileName(jsonEntryKey) ?? throw new InvalidDataException("Nie można określić nazwy pliku JSON."),
+                    newMeta.SourceSha512 ?? throw new InvalidDataException("Nie wyliczono sumy SHA-512 pliku JSON."),
+                    ct);
             }
+
+            FlatFileMetadataValidator.Validate(newMeta);
+            await FlatFileChecksumValidator.VerifyBinaryFileAsync(tempBin, newMeta.BinarySha512, ct);
+            using (var validationStore = new WhiteListBinaryStore(tempBin, newMeta.Iterations, newMeta.TotalHashesCount)) { }
+            if (_blobContainer is not null)
+                await File.WriteAllTextAsync(pendingBlobPath, "prepared", ct);
+
             File.Delete(temp7z);
             File.Move(tempBin, finalBinPath, overwrite: true);
             await File.WriteAllTextAsync(localMetaPath, System.Text.Json.JsonSerializer.Serialize(newMeta), ct);
 
             if (_blobContainer is not null)
-            {
-                await _blobContainer.GetBlobClient($"{rawDate}.bin").UploadAsync(finalBinPath, overwrite: true, ct);
-                await _blobContainer.GetBlobClient($"{rawDate}.meta.json").UploadAsync(BinaryData.FromObjectAsJson(newMeta), overwrite: true, ct);
-            }
+                await File.WriteAllTextAsync(pendingBlobPath, "ready", ct);
 
-            _manager.RegisterOrUpdateDay(dateIso, finalBinPath, newMeta.Iterations, newMeta.Masks);
+            _manager.RegisterOrUpdateDay(dateIso, finalBinPath, newMeta.Iterations, newMeta.Masks, newMeta.TotalHashesCount);
+            if (_blobContainer is not null)
+                return await TryCompletePendingBlobUploadAsync(rawDate, ct);
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -215,5 +282,79 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
             if (File.Exists(temp7z)) try { File.Delete(temp7z); } catch { }
             if (File.Exists(tempBin)) try { File.Delete(tempBin); } catch { }
         }
+    }
+
+    internal static async Task<bool> DownloadFlatFileArchiveAsync(
+        HttpClient client,
+        string flatFileUrl,
+        string destinationPath,
+        CancellationToken ct)
+    {
+        using var downloadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        TimeSpan timeout = client.Timeout == Timeout.InfiniteTimeSpan
+            ? TimeSpan.FromMinutes(10)
+            : client.Timeout;
+        downloadCts.CancelAfter(timeout);
+
+        try
+        {
+            using var response = await client.GetAsync(
+                flatFileUrl, HttpCompletionOption.ResponseHeadersRead, downloadCts.Token);
+            if (!response.IsSuccessStatusCode)
+                return false;
+
+            await using var file = new FileStream(
+                destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            await response.Content.CopyToAsync(file, downloadCts.Token);
+            return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (File.Exists(destinationPath))
+                    File.Delete(destinationPath);
+            }
+            catch { }
+            return false;
+        }
+    }
+
+    private async Task<bool> TryCompletePendingBlobUploadAsync(string rawDate, CancellationToken ct)
+    {
+        if (_blobContainer is null)
+            return true;
+
+        string pendingBlobPath = Path.Combine(_dataDir, rawDate + ".blob-pending");
+        try
+        {
+            if (!File.Exists(pendingBlobPath)
+                || !string.Equals(await File.ReadAllTextAsync(pendingBlobPath, ct), "ready", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            string finalBinPath = Path.Combine(_dataDir, rawDate + ".bin");
+            string localMetaPath = Path.Combine(_dataDir, rawDate + ".meta.json");
+            await UploadArtifactsToBlobAsync(rawDate, finalBinPath, localMetaPath, ct);
+            File.Delete(pendingBlobPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Snapshot dnia {Date} pozostaje dostępny lokalnie; ponowię upload do Blob Storage.", rawDate);
+            return false;
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Timeout uploadu snapshotu dnia {Date}; pozostawiam go dostępnego lokalnie.", rawDate);
+            return false;
+        }
+    }
+
+    private async Task UploadArtifactsToBlobAsync(string rawDate, string binPath, string metaPath, CancellationToken ct)
+    {
+        await _blobContainer!.GetBlobClient($"{rawDate}.bin").UploadAsync(binPath, overwrite: true, ct);
+        await _blobContainer.GetBlobClient($"{rawDate}.meta.json").UploadAsync(metaPath, overwrite: true, ct);
     }
 }

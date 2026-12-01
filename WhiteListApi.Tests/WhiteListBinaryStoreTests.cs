@@ -76,16 +76,51 @@ public class WhiteListBinaryStoreTests
     }
 
     [Fact]
-    public void ContainsHash_WorksWithEmptyFile()
+    public void Constructor_RejectsEmptyFile()
     {
         string tempPath = Path.GetTempFileName();
         try
         {
             File.WriteAllBytes(tempPath, []);
 
-            using var store = new WhiteListBinaryStore(tempPath, iterations: 5000);
-            Assert.Equal(0, store.ElementsCount);
-            Assert.False(store.ContainsHash((UInt128)12345));
+            Assert.Throws<InvalidDataException>(() => new WhiteListBinaryStore(tempPath, iterations: 5000));
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(5001)]
+    public void Constructor_RejectsUnsupportedIterationCount(int iterations)
+    {
+        string tempPath = Path.GetTempFileName();
+        try
+        {
+            UInt128[] hashes = [10, 20];
+            File.WriteAllBytes(tempPath, MemoryMarshal.AsBytes(hashes.AsSpan()).ToArray());
+
+            Assert.Throws<InvalidDataException>(() => new WhiteListBinaryStore(tempPath, iterations));
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void Constructor_RejectsUnsortedFile()
+    {
+        string tempPath = Path.GetTempFileName();
+        try
+        {
+            UInt128[] hashes = [20, 10];
+            File.WriteAllBytes(tempPath, MemoryMarshal.AsBytes(hashes.AsSpan()).ToArray());
+
+            Assert.Throws<InvalidDataException>(() => new WhiteListBinaryStore(tempPath, iterations: 5000));
         }
         finally
         {

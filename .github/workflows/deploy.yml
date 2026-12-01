@@ -11,6 +11,10 @@ env:
   AZURE_RESOURCE_GROUP: rg-whitelist-pl
   CONTAINER_APP_NAME: ca-whitelist-api
   LOCATION: polandcentral
+  TABLE_STORAGE_URI: ${{ vars.TABLE_STORAGE_URI }}
+  BLOB_STORAGE_URI: ${{ vars.BLOB_STORAGE_URI }}
+  AUDIT_TABLE_NAME: ${{ vars.AUDIT_TABLE_NAME || 'whitelist_audit' }}
+  CLIENT_QUOTAS: ${{ vars.CLIENT_QUOTAS || 'klucz-klienta-standard:1000,klucz-klienta-premium:50000' }}
 
 jobs:
   test-and-deploy:
@@ -30,6 +34,13 @@ jobs:
       - name: Run unit tests
         run: dotnet test WhiteListApi.slnx -c Release --no-restore --verbosity normal
 
+      - name: Validate Azure storage configuration
+        run: |
+          if [[ -z "$TABLE_STORAGE_URI" ]]; then
+            echo "Set the TABLE_STORAGE_URI GitHub repository variable before deploying." >&2
+            exit 1
+          fi
+
       - name: Azure Login (OIDC)
         uses: azure/login@v2
         with:
@@ -39,10 +50,21 @@ jobs:
 
       - name: Build and Deploy to Azure Container Apps
         run: |
+          env_vars=(
+            "TABLE_STORAGE_URI=$TABLE_STORAGE_URI"
+            "AUDIT_TABLE_NAME=$AUDIT_TABLE_NAME"
+            "CLIENT_QUOTAS=$CLIENT_QUOTAS"
+            "TZ=Europe/Warsaw"
+            "DOTNET_GCHeapHardLimit=0x30000000"
+          )
+          if [[ -n "$BLOB_STORAGE_URI" ]]; then
+            env_vars+=("BLOB_STORAGE_URI=$BLOB_STORAGE_URI")
+          fi
           az containerapp up \
             --name ${{ env.CONTAINER_APP_NAME }} \
             --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
             --location ${{ env.LOCATION }} \
             --source . \
             --ingress external \
-            --target-port 8080
+            --target-port 8080 \
+            --env-vars "${env_vars[@]}"

@@ -356,7 +356,7 @@ IMAGE="docker.io/mojekonto/whitelist-api:sha-<commit>" \
 Odpowiedniki parametrów PowerShell to `-DeployMode image -Image "mojrejestr.azurecr.io/whitelist-api:v1.2.0" -AcrResourceGroup "rg-rejestru"` oraz `-DeployMode build-image -AcrName "mojrejestr" -AcrResourceGroup "rg-rejestru" -ImageTag "v1.2.0"`. Docker Hub można wdrożyć przez `-DeployMode image -Image "docker.io/mojekonto/whitelist-api:sha-<commit>"`. Przy `build-image` skrypt utworzy rejestr ACR w podanej grupie zasobów, jeśli jeszcze nie istnieje; jego nazwa musi być globalnie unikalna. Dla ACR skrypt nadaje dedykowanej Managed Identity rolę `AcrPull`; Docker Hub używa publicznego pulla albo podanych poświadczeń. `ACR_RESOURCE_GROUP` (`-AcrResourceGroup`) domyślnie przyjmuje wartość `RESOURCE_GROUP` (`-ResourceGroup`).
 
 #### Budowanie i publikowanie na Docker Hub przez GitHub Actions
-Workflow `.github/workflows/dockerhub-publish.yml` uruchamia testy, buduje obraz z `Dockerfile` i publikuje go na Docker Hub. Dodaj w ustawieniach repozytorium GitHub sekrety `DOCKERHUB_USERNAME` oraz `DOCKERHUB_TOKEN` (token Docker Hub z prawem zapisu). Push do `main` publikuje tag `latest` i tag SHA commita; tag `v*` publikuje dodatkowo tag wersji. Obraz budowany jest dla `linux/amd64`, zgodnie z hostowanym środowiskiem Azure Container Apps.
+Workflow `.github/workflows/dockerhub-publish.yml` uruchamia się ręcznie przez `workflow_dispatch`; push do `main` ani utworzenie tagu nie uruchamia go automatycznie. Po ręcznym uruchomieniu buduje obraz z `Dockerfile` i publikuje go na Docker Hub. Dodaj w ustawieniach repozytorium GitHub sekrety `DOCKERHUB_USERNAME` oraz `DOCKERHUB_TOKEN` (token Docker Hub z prawem zapisu). Publikowane tagi zależą od refa wybranego podczas uruchomienia: na domyślnej gałęzi powstają `latest` i SHA commita, a dla refa `v*` także tag wersji. Obraz budowany jest dla `linux/amd64`, zgodnie z hostowanym środowiskiem Azure Container Apps.
 
 Po publikacji można uruchomić skrypt wdrożeniowy bez checkoutu projektu, podając jedynie opublikowany obraz oraz wymagane parametry Azure. Do publicznego repozytorium Docker Hub nie potrzeba credentiali. Dla prywatnego repozytorium ustaw `DOCKERHUB_USERNAME` i `DOCKERHUB_TOKEN` w środowisku uruchomienia skryptu albo użyj parametrów PowerShell `-DockerHubUsername` i `-DockerHubToken`; token nie jest wypisywany przez skrypt. Skrypt nadal potrzebuje Azure CLI (`az`) i zalogowanej subskrypcji.
 
@@ -480,9 +480,10 @@ az containerapp revision restart \
 ---
 
 ### 5.5. Ciągła integracja i wdrożenie (CI/CD)
-W katalogu `.github/workflows/` przygotowane są dwa przepływy GitHub Actions:
-- **`ci.yml`**: Uruchamiany przy każdym Pull Requeście i wypchnięciu do gałęzi `main`. Przywraca pakiety, kompiluje projekt w konfiguracji `Release` i uruchamia 58 testów jednostkowych xUnit z raportem pokrycia kodu.
-- **`deploy.yml`**: Uruchamiany automatycznie po przejściu testów na gałęzi `main` – loguje się do Azure przy użyciu tożsamości federacyjnej OIDC (`azure/login@v2`) i wdraża nową wersję do Azure Container Apps.
+W katalogu `.github/workflows/` są trzy przepływy GitHub Actions:
+- **`ci.yml`**: Uruchamia się przy Pull Requeście do `main`, pushu do `main` albo ręcznie. Przywraca pakiety, kompiluje projekt w konfiguracji `Release` i uruchamia testy xUnit z raportem pokrycia kodu.
+- **`deploy.yml`**: Uruchamia się ręcznie przez `workflow_dispatch`. Loguje się do Azure przy użyciu tożsamości federacyjnej OIDC (`azure/login@v2`) i wdraża wybraną wersję do Azure Container Apps. Zakończenie CI nie uruchamia automatycznie wdrożenia. W ustawieniach repozytorium GitHub dodaj zmienną `TABLE_STORAGE_URI` z adresem usługi Table Storage. Opcjonalnie dodaj `BLOB_STORAGE_URI`, `AUDIT_TABLE_NAME` i `CLIENT_QUOTAS`. Tożsamość zarządzana Container App musi mieć rolę `Storage Table Data Contributor` dla konta Storage oraz `Storage Blob Data Contributor`, jeśli ustawiono URI Blob; skrypt `deploy-azure.sh` konfiguruje te role podczas pełnego bootstrapu.
+- **`dockerhub-publish.yml`**: Uruchamia się ręcznie przez `workflow_dispatch`; publikacja obrazu nie jest wyzwalana automatycznie przez push ani tag.
 
 ---
 
@@ -518,7 +519,7 @@ W katalogu tym tworzone są:
 * `{RRRRMMDD}.7z.tmp` i `{RRRRMMDD}.bin.tmp` – pliki tymczasowe tworzone wyłącznie na czas pobierania i strumieniowego parsowania paczki z MF, usuwane natychmiast po wygenerowaniu właściwego pliku `.bin`.
 
 **Zasady retencji i usuwania:**
-Aplikacja utrzymuje aktywne dane lokalne dla **3 ostatnich dni** (dzisiaj, wczoraj, przedwczoraj wg strefy `Europe/Warsaw`). `MultiDayWhiteListManager.EnforceRetentionPolicy()` usuwa starsze załadowane snapshoty i ich pliki `.bin` oraz `.meta.json`. Po każdej synchronizacji dodatkowe sprzątanie usuwa datowane lokalne pliki `.bin`, `.meta.json`, `.7z.tmp` i `.bin.tmp`, których czas ostatniej modyfikacji przekracza 5 dni; obejmuje to również osierocone pliki po przerwanym procesie.
+Aplikacja utrzymuje aktywne dane lokalne dla **3 ostatnich dni** (dzisiaj, wczoraj, przedwczoraj wg strefy `Europe/Warsaw`). `MultiDayWhiteListManager.EnforceRetentionPolicy()` usuwa starsze załadowane snapshoty i ich pliki `.bin` oraz `.meta.json`. Po każdej synchronizacji dodatkowe sprzątanie usuwa datowane lokalne pliki `.bin`, `.meta.json`, `.blob-pending`, `.7z.tmp` i `.bin.tmp`, których czas ostatniej modyfikacji przekracza 5 dni; obejmuje to również osierocone pliki po przerwanym procesie.
 
 **W chmurze (Azure Container Apps):**
 Jeśli skonfigurowano zmienną środowiskową `BLOB_STORAGE_URI`, przetworzone pliki `.bin` oraz `.meta.json` są automatycznie wysyłane do **Azure Blob Storage**. Kolejne uruchomienia lub nowe instancje kontenera pobierają gotowe pliki binarne bezpośrednio z Blob Storage w zaledwie 1–2 sekundy (pomijając czasochłonne pobieranie i rozpakowywanie `.7z` z serwerów MF).
