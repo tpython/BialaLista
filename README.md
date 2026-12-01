@@ -17,11 +17,11 @@ Projekt został zaprojektowany z myślą o hostingu w środowisku bezserwerowym 
 * **Strumieniowe przetwarzanie pliku płaskiego:**
   Archiwa `.7z` z serwerów MF są rozpakowywane w locie (`SharpCompress 0.48.0`) i parsowane strumieniowo przez `Utf8JsonReader` na buforze 64 KB z `ArrayPool<byte>.Shared`.
 * **Retencja 3 dni i Fallback do API MF:**
-  Aplikacja utrzymuje retencję lokalnych plików `.bin` dla 3 ostatnich dni wg strefy `Europe/Warsaw`. Jeśli zapytanie dotyczy starszej daty lub plik na bieżący dzień nie został jeszcze opublikowany przez MF po północy, następuje automatyczne odpytanie oficjalnego API MF z buforowaniem w `IMemoryCache` (TTL 6h).
+  Aplikacja utrzymuje retencję lokalnych plików `.bin` dla 3 ostatnich dni wg strefy `Europe/Warsaw`. Jeśli zapytanie dotyczy starszej daty lub plik na bieżący dzień nie został jeszcze opublikowany przez MF po północy, następuje automatyczne odpytanie oficjalnego API MF z buforowaniem w `IMemoryCache` (TTL 6h). Odpowiedzi MF są ograniczone do 1 MiB przed walidacją i buforowaniem; cache ma limit około 32 MiB.
 * **Niezależność od nagłówków HTTP:**
   Systemy ERP nie muszą przesyłać własnych nagłówków (np. `X-Api-Key`). Klucz klienta może być przekazany w ścieżce URL (`/k/{apiKey}/api/check/...`), parametrze query (`?apiKey=...`) lub rozliczany po adresie IP klienta (z pełną obsługą `X-Forwarded-For` za Ingress ACA).
 * **Asynchroniczny audyt należytej staranności:**
-  Każda weryfikacja generuje unikalny `requestId` i trafia do nieblokującego kanału `Channel<AuditLogEntry>`, który zapisuje paczki do **Azure Blob Storage** (`.jsonl`) oraz transakcyjnie do **Azure Table Storage** jako dowód dochowania należytej staranności przed organami skarbowymi.
+  Każda weryfikacja trafia do nieblokującego kanału `Channel<AuditLogEntry>`, który zapisuje paczki do **Azure Blob Storage** (`.jsonl`) oraz transakcyjnie do **Azure Table Storage**. Fallback `check` nadaje każdemu wpisowi własny identyfikator audytu i zapisuje osobno `requestId` MF, również przy trafieniu cache. Zapis paczki jest ponawiany do trzech razy; trwały błąd zwiększa licznik `FailedStorageEntryCount` i trafia do logu. Przy długiej awarii storage wpisy nadal mogą zostać utracone po wyczerpaniu prób.
 
 ---
 
@@ -36,7 +36,7 @@ flowchart TD
         Kestrel --> Limiter["Rate Limiter (Concurrency max 16 + Dzienny limit per klucz)"]
         Limiter --> PreFlight["Walidacja wstępna (Suma kontrolna NIP, REGON, NRB Modulo 97)"]
         PreFlight --> Manager{"MultiDayWhiteListManager (Data w retencji 3 dni?)"}
-        
+
         Manager -->|Tak: Lokalny plik binarny| Hasher["WhiteListHasher (5000 iteracji SHA-512 na stosie, 0 alokacji)"]
         Hasher --> BinSearch["WhiteListBinaryStore (MemoryMappedFile BinarySearch UInt128)"]
         BinSearch -->|Trafienie bezpośrednie| ResultFound["Wynik: accountAssigned = TAK"]
@@ -45,7 +45,7 @@ flowchart TD
 
         Manager -->|Nie: Brak pliku lub data > 3 dni| Cache{"IMemoryCache"}
         Cache -->|Hit| CachedResp["Odpowiedź z Cache"]
-        Cache -->|Miss| MfFallback["Oficjalna bramka MF (https://wl-api.mf.gov.pl)"]
+        Cache -->|Miss| MfFallback["Oficjalne API MF (https://wykazpodatnikowvat.mf.gov.pl)"]
         MfFallback --> CacheStore["Zapisz w IMemoryCache (TTL 6h)"]
     end
 
@@ -116,6 +116,8 @@ curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/0210201
 * `accountAssigned`: `"TAK"` (rachunek figuruje na Białej Liście) lub `"NIE"` (brak powiązania).
 * `requestId`: unikalny identyfikator zapytania służący jako dowód należytej staranności w celach audytowych.
 
+W audycie `check` identyfikator lokalny jest inny niż `requestId` zwrócony przez MF. Dzięki temu wielokrotne odpowiedzi z cache nie nadpisują wiersza Table; identyfikator MF jest zachowany w polu `MfRequestId`.
+
 ---
 
 ### 3.2. Weryfikacja po numerze REGON
@@ -136,7 +138,47 @@ curl -X GET "http://localhost:8080/api/check/regon/012100784/bank-account/021020
 
 ---
 
-### 3.3. Sonda diagnostyczna i gotowości (`/healthz`)
+### 3.3. Wyszukiwanie i status VAT przez API MF
+
+Poniższe trasy przekazują żądanie bezpośrednio do oficjalnego API MF. Wszystkie metody `search` wymagają `date` w formacie `YYYY-MM-DD`; metoda statusu przyjmuje datę opcjonalnie. Trasy obsługują również prefiks `/k/{apiKey}/`. Alternatywnie `apiKey` można przekazać w query, a brak klucza rozliczany jest po IP.
+
+| Metoda | Trasa | Parametry |
+| :--- | :--- | :--- |
+| Rachunek | `GET /api/search/bank-account/{bankAccount}` | Jeden prawidłowy NRB, wymagane `date` |
+| Rachunki | `GET /api/search/bank-accounts/{bankAccounts}` | 1–30 prawidłowych NRB rozdzielonych przecinkami, wymagane `date` |
+| NIP | `GET /api/search/nip/{nip}` | Jeden prawidłowy NIP, wymagane `date` |
+| NIP-y | `GET /api/search/nips/{nips}` | 1–30 prawidłowych NIP-ów rozdzielonych przecinkami, wymagane `date` |
+| REGON | `GET /api/search/regon/{regon}` | Jeden prawidłowy REGON 9- lub 14-cyfrowy, wymagane `date` |
+| REGON-y | `GET /api/search/regons/{regons}` | 1–30 prawidłowych REGON-ów rozdzielonych przecinkami, wymagane `date` |
+| Status VAT | `GET /api2/status/nip/{nip}` | Jeden prawidłowy NIP, `date` opcjonalne |
+
+Przykłady:
+
+```bash
+# Pojedynczy NIP
+curl "http://localhost:8080/api/search/nip/5260250995?date=2026-11-30"
+
+# Lista rachunków (przecinek jest separatorem pozycji)
+curl "http://localhost:8080/api/search/bank-accounts/94102010260000140201648043,61109010140000071219812874?date=2026-11-30"
+
+# REGON z kluczem klienta w ścieżce
+curl "http://localhost:8080/k/erp-standard/api/search/regon/012584144?date=2026-11-30"
+
+# Status VAT; klucz query jest używany lokalnie do limitowania
+curl "http://localhost:8080/api2/status/nip/5260250995?apiKey=erp-standard"
+```
+
+Klucz `apiKey` służy wyłącznie do limitowania po stronie BiałaLista. Nie jest wysyłany do MF; proxy przekazuje tylko obsługiwaną datę i identyfikatory. Metody `search` zwracają kształt odpowiedzi wyszukiwania MF (także dla list), a `/api2/status/nip/{nip}` zachowuje odrębny kształt statusu VAT; proxy nie ujednolica tych odpowiedzi. Poprawny JSON MF, jego status HTTP, `Content-Type` i `requestId` są przekazywane bez mapowania, łącznie z oryginalnym kodowaniem treści. Niepoprawny JSON, nieobsługiwane kodowanie lub body większe niż 1 MiB zwraca `502 Bad Gateway`; przekroczenie limitu czasu zwraca `504 Gateway Timeout`. Odpowiedź jest wstępnie buforowana w pamięci w granicach limitu, aby zweryfikować cały JSON przed wysłaniem. Jeśli body zaczęło już płynąć do klienta i zapis się nie powiedzie, połączenie jest przerywane.
+
+Wywołania wychodzące do MF korzystają z odrębnych dziennych budżetów `search`, `check` i WL2 status, według daty w strefie `Europe/Warsaw`. Fallback `check` zużywa budżet tylko przy rzeczywistym zapytaniu do MF; lokalne trafienie pliku binarnego i trafienie cache nie zużywają limitu. Domyślne wartości z zapasem to odpowiednio 90/100, 4500/5000 i 45000/50000 wywołań na dzień (konfiguracja/maksimum MF). Są to trzy osobne liczniki: limit `search` nie zmniejsza limitu `check`, więc dotychczasowe sprawdzanie NIP+IBAN zachowuje wyższy budżet. Nie ma wspólnego limitu 90 wywołań.
+
+Jeżeli oficjalne MF zwróci HTTP `429` dla `search` lub `check`, aplikacja zapisuje współdzieloną blokadę tych dwóch kategorii do końca dnia `Europe/Warsaw`. Dzień blokady jest taki sam jak dzień zarezerwowanego limitu; replika ustawia też lokalną blokadę przed maksymalnie trzema próbami zapisu w Table Storage. Jest to bezpiecznik odrębny od liczników liczbowych i uwzględnia możliwość blokady obu metod po wyczerpaniu limitu u dostawcy. Blokada nie obejmuje WL2 status. W środowisku lokalnym `Development` liczniki i blokada są pamięciowe. W pozostałych środowiskach brak lub awaria licznika blokuje wywołanie MF.
+
+Limit czasu `MF_API_REQUEST_TIMEOUT_SECONDS` obejmuje także oczekiwanie na współdzielony licznik, wywołanie MF i odczyt body. W środowisku `Development` nagłówki `X-Forwarded-*` są ignorowane. Poza nim aplikacja zakłada ruch przez Azure Container Apps Ingress i przetwarza najwyżej jeden element `X-Forwarded-For`; nie należy udostępniać kontenera klientom z pominięciem ingressu.
+
+API MF 1.6.2 nie udostępnia technicznej trasy wyszukiwania po nazwie podmiotu, więc nie ma jej w proxy.
+
+### 3.4. Sonda diagnostyczna i gotowości (`/healthz`)
 
 ```http
 GET /healthz
@@ -146,18 +188,22 @@ Służy jako **Readiness** oraz **Liveness probe** w Azure Container Apps / Kube
 * **`200 OK` (Healthy):** Zwracany, gdy co najmniej jeden dzień danych został w pełni załadowany do pamięci.
 * **`503 Service Unavailable` (Starting):** Zwracany w trakcie rozruchu kontenera, zanim dane zostaną pobrane i zmapowane. Dzięki temu Ingress nie kieruje ruchu produkcyjnego do niegotowego kontenera.
 
+Odpowiedź zawiera też `auditDroppedEntryCount` (wpisy odrzucone przez pełny kanał) i `auditFailedStorageEntryCount` (wpisy bez potwierdzonego zapisu do skonfigurowanych magazynów). Liczniki dotyczą bieżącej repliki i resetują się po jej restarcie.
+
 ```json
 {
   "status": "Healthy",
   "loadedDates": ["20261014", "20261013", "20261012"],
   "memoryAllocatedMb": 24.51,
+  "auditDroppedEntryCount": 0,
+  "auditFailedStorageEntryCount": 0,
   "machineTime": "2026-10-14T17:35:00.0000000Z"
 }
 ```
 
 ---
 
-### 3.4. Kody błędów
+### 3.5. Kody błędów
 
 Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Finansów:
 
@@ -168,7 +214,13 @@ Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Fin
 | `WL-115` | `400 Bad Request` | Niepoprawny rachunek bankowy NRB (błędna długość 26 cyfr lub suma kontrolna Modulo 97). |
 | `WL-111` | `400 Bad Request` | Niepoprawny format daty (wymagany `YYYY-MM-DD`). |
 | `RATE-LIMIT` | `429 Too Many Requests` | Przekroczono dzienny limit zapytań dla danego klucza/IP lub serwer przetwarza więcej niż 16 równoległych zapytań. |
+| `CLIENT-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego limitu skonfigurowanego klucza klienta. |
 | `WL-500` | `502 Bad Gateway` | Błąd komunikacji z oficjalną bramką Ministerstwa Finansów w trybie Fallback. |
+| `MF-INVALID-INPUT` | `400 Bad Request` | Niepoprawny identyfikator, data lub lista w nowej metodzie proxy. |
+| `MF-API-QUOTA` | `429 Too Many Requests` | Wyczerpał się dzienny budżet odpowiedniej kategorii MF. |
+| `MF-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego licznika wywołań MF. |
+| `MF-TIMEOUT` | `504 Gateway Timeout` | Upłynął wspólny limit czasu rezerwacji budżetu i wywołania MF. |
+| `MF-UPSTREAM-ERROR` | `502 Bad Gateway` | Błąd transportu, niepoprawny JSON, nieobsługiwane kodowanie lub body większe niż 1 MiB. |
 
 ---
 
@@ -178,9 +230,15 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 
 | Zmienna środowiskowa | Domyślna wartość | Opis |
 | :--- | :--- | :--- |
-| `MF_API_BASE_URL` | `https://wl-api.mf.gov.pl/` | Adres oficjalnego API Wykazu Podatników VAT do zapytań Fallback. |
+| `MF_API_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/` | Bazowy adres oficjalnego API MF dla check fallback i proxy pozostałych metod. |
+| `MF_API_SEARCH_DAILY_REQUEST_LIMIT` | `90` | Dzienny limit metod `search`; zakres 1–100. |
+| `MF_API_CHECK_DAILY_REQUEST_LIMIT` | `4500` | Dzienny limit fallbacku `check`; zakres 1–5000. |
+| `MF_API_WL2_DAILY_REQUEST_LIMIT` | `45000` | Dzienny limit WL2 status; zakres 1–50000. |
+| `MF_API_DAILY_REQUEST_LIMIT` | *(alias search)* | Alias `MF_API_SEARCH_DAILY_REQUEST_LIMIT`; nie ogranicza kategorii `check` ani WL2. Nowa nazwa ma pierwszeństwo, jeśli podano obie. |
+| `MF_API_REQUEST_TIMEOUT_SECONDS` | `15` | Limit czasu rezerwacji budżetu i całego żądania MF, w tym odczytu body; zakres 1–120 sekund. Timeout zwraca `504`. |
+| `MF_API_QUOTA_TABLE_NAME` | `mfapiquota` | Dedykowana tabela Azure Table Storage dla współdzielonego licznika MF. Nazwa: 3–63 znaki, litera na początku, dalej litery/cyfry. |
 | `BLOB_STORAGE_URI` | *(brak)* | URI kontenera Azure Blob Storage z wygenerowanymi plikami `.bin` i logami audytu. |
-| `TABLE_STORAGE_URI` | *(brak)* | URI usługi Azure Table Storage do logowania audytowego. |
+| `TABLE_STORAGE_URI` | *(brak)* | URI usługi Azure Table Storage do logów audytowych, wspólnego budżetu MF i dziennych limitów skonfigurowanych kluczy. W środowisku innym niż Development brak URI blokuje outbound calls do MF; lokalne weryfikacje i limity kluczy działają w pamięci repliki. |
 | `AUDIT_TABLE_NAME` | `whitelist_audit` | Nazwa tabeli w Table Storage. |
 | `CLIENT_QUOTAS` | `klucz-klienta-standard:1000,klucz-klienta-premium:50000` | Dzienne limity zapytań per klucz. Format: `klucz1:1000,klucz2:50000` (dozwolone są też `;` i `=`). |
 | `DOTNET_GCHeapHardLimit` | `0x30000000` (768 MB) | Twardy limit pamięci sterty GC (ochrona przed OOM w kontenerze 1.0 GiB). |
@@ -188,7 +246,7 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 
 ### 4.1. Klucze klientów i limity dzienne
 
-Wpis w `CLIENT_QUOTAS` przypisuje nazwę/klucz klienta do maksymalnej liczby zapytań na dobę. Ten sam klucz należy przekazywać w ścieżce URL `/k/{apiKey}/...` albo jako parametr `?apiKey=...`. Na przykład konfiguracja:
+Wpis w `CLIENT_QUOTAS` przypisuje nazwę/klucz klienta do maksymalnej liczby zapytań na dobę. Ten sam klucz należy przekazywać w ścieżce URL `/k/{apiKey}/...` albo jako parametr `?apiKey=...`. Gdy skonfigurowano Azure Table, limit klucza jest atomowo zliczany według dnia `Europe/Warsaw` we wspólnej tabeli `MF_API_QUOTA_TABLE_NAME`; klucz klienta jest przechowywany jako skrót. Bez Table licznik pozostaje pamięciowy w każdej replice, aby zachować obsługę lokalną bez Storage. Limit IP dla braku lub nieznanego klucza również pozostaje lokalny i ma 24-godzinne okno stałe. Przy dwóch replikach limity lokalne mogą łącznie dopuścić do dwukrotności skonfigurowanej wartości.
 
 ```text
 CLIENT_QUOTAS="erp-standard:5000,erp-premium:50000,biuro-abc:12000"
@@ -212,6 +270,8 @@ az containerapp update \
 ```
 
 Klucz służy do identyfikacji limitu, **nie jest uwierzytelnieniem ani ochroną dostępu do API**: aplikacja nie sprawdza, czy wywołujący ma prawo użyć danego klucza. Nie umieszczaj w nim haseł ani innych sekretów; jeśli API wymaga kontroli dostępu, skonfiguruj ją dodatkowo na poziomie ingressu lub warstwy uwierzytelniania.
+
+Do partycji współdzielonej trafiają tylko klucze wpisane w `CLIENT_QUOTAS`, gdy skonfigurowano Azure Table. Brak klucza lub nieznany klucz (także zmieniany między wywołaniami) używa adresu IP klienta, więc rotowanie dowolnych wartości `apiKey` nie tworzy nowych limitów. Bez Table ograniczenia klientów są lokalne dla procesu; w ACA dwie repliki mogą łącznie obsłużyć do dwukrotności limitu.
 
 ---
 
@@ -470,7 +530,7 @@ sudo systemctl status bialalista-api
 sudo journalctl -u bialalista-api -f
 ```
 
-Po instalacji sprawdź i uzupełnij `/etc/bialalista/bialalista.env`. Można tam ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI` i `TABLE_STORAGE_URI`. Bez Blob/Table Storage aplikacja nadal obsługuje zapytania, ale audyt nie jest trwale zapisywany.
+Po instalacji sprawdź i uzupełnij `/etc/bialalista/bialalista.env`. Można tam ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI` i `TABLE_STORAGE_URI`. Bez Blob/Table Storage aplikacja nadal obsługuje lokalne zapytania po IP, ale audyt nie jest trwale zapisywany; rozpoznane klucze w środowisku innym niż Development wymagają współdzielonej tabeli.
 
 ### Budowanie obrazu Docker lokalnie:
 ```bash

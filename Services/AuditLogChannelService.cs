@@ -2,6 +2,8 @@ namespace WhiteListApi.Services;
 
 using System.Text;
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Globalization;
 using System.Threading.Channels;
 using Azure.Data.Tables;
 using Azure.Storage.Blobs;
@@ -16,16 +18,21 @@ public readonly record struct AuditLogEntry(
     string Identifier,
     string BankAccount,
     string AccountAssigned,
-    string Source);
+    string Source,
+    string? Operation = null,
+    int? StatusCode = null,
+    string? MfRequestId = null);
 
-public sealed class AuditLogChannelService : BackgroundService
+public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
 {
     private readonly Channel<AuditLogEntry> _channel = Channel.CreateBounded<AuditLogEntry>(
-        new BoundedChannelOptions(20_000) { FullMode = BoundedChannelFullMode.DropOldest });
+        new BoundedChannelOptions(20_000) { FullMode = BoundedChannelFullMode.Wait });
 
     private readonly BlobContainerClient? _blobContainer;
     private readonly TableClient? _tableClient;
     private readonly ILogger<AuditLogChannelService> _logger;
+    private long _droppedEntryCount;
+    private long _failedStorageEntryCount;
 
     public AuditLogChannelService(
         IServiceProvider sp,
@@ -36,7 +43,18 @@ public sealed class AuditLogChannelService : BackgroundService
         _logger = logger;
     }
 
-    public void Enqueue(AuditLogEntry entry) => _channel.Writer.TryWrite(entry);
+    public long DroppedEntryCount => Interlocked.Read(ref _droppedEntryCount);
+    public long FailedStorageEntryCount => Interlocked.Read(ref _failedStorageEntryCount);
+
+    public void Enqueue(AuditLogEntry entry)
+    {
+        if (_channel.Writer.TryWrite(entry))
+            return;
+
+        long dropped = Interlocked.Increment(ref _droppedEntryCount);
+        if (dropped == 1 || dropped % 100 == 0)
+            _logger.LogWarning("Kanał audytowy odrzucił wpisy z powodu pełnej kolejki. Łączna liczba odrzuconych wpisów: {DroppedEntryCount}.", dropped);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -46,6 +64,7 @@ public sealed class AuditLogChannelService : BackgroundService
         var batch = new List<AuditLogEntry>(500);
         while (!stoppingToken.IsCancellationRequested)
         {
+            bool retainBatchForShutdown = false;
             try
             {
                 // Czekamy na pierwszy element w kanale
@@ -83,21 +102,23 @@ public sealed class AuditLogChannelService : BackgroundService
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
+                retainBatchForShutdown = true;
                 break;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Błąd podczas zapisu paczki logów audytowych.");
+                RecordStorageFailure(batch.Count, ex);
             }
             finally
             {
-                // Zawsze czyścimy batch, zapobiegając wyciekowi pamięci i zapętleniu ponowień
-                batch.Clear();
+                if (!retainBatchForShutdown)
+                    batch.Clear();
             }
         }
 
         // Graceful Drain: opróżnienie pozostałych w kanale elementów przed zakończeniem pracy
-        await DrainRemainingLogsAsync();
+        await DrainRemainingLogsAsync(batch);
     }
 
     private async Task InitializeStorageAsync(CancellationToken ct)
@@ -117,101 +138,182 @@ public sealed class AuditLogChannelService : BackgroundService
 
     private async Task FlushBatchAsync(List<AuditLogEntry> batch, CancellationToken ct)
     {
-        // 1. Zapis paczki do Azure Blob Storage (.jsonl)
-        if (_blobContainer is not null)
-        {
-            try
-            {
-                string day = DateTime.UtcNow.ToString("yyyyMMdd");
-                var blob = _blobContainer.GetBlobClient($"audit/{day}/{Guid.NewGuid():N}.jsonl");
-                var sb = new StringBuilder(batch.Count * 128);
-                foreach (var item in batch)
-                    sb.AppendLine(JsonSerializer.Serialize(item));
+        if (batch.Count == 0)
+            return;
 
-                await blob.UploadAsync(BinaryData.FromString(sb.ToString()), overwrite: true, ct);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Błąd podczas zapisu paczki logów audytowych do Azure Blob Storage.");
-            }
+        if (_blobContainer is null && _tableClient is null)
+        {
+            RecordStorageFailure(batch.Count, null);
+            return;
         }
 
-        // 2. Zapis transakcyjny do Azure Table Storage (paczki do 100 elementów per PartitionKey)
-        if (_tableClient is not null)
+        string? blobName = null;
+        BinaryData? blobPayload = null;
+        if (_blobContainer is not null)
+        {
+            var jsonLines = new StringBuilder(batch.Count * 160);
+            foreach (AuditLogEntry entry in batch)
+                jsonLines.AppendLine(JsonSerializer.Serialize(entry));
+
+            string payload = jsonLines.ToString();
+            string contentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
+            DateTimeOffset timestamp = DateTimeOffset.TryParse(
+                batch[0].TimestampUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out DateTimeOffset parsedTimestamp)
+                ? parsedTimestamp.ToUniversalTime()
+                : DateTimeOffset.UtcNow;
+            blobName = $"audit/{timestamp:yyyyMMdd}/{contentHash}.jsonl";
+            blobPayload = BinaryData.FromString(payload);
+        }
+
+        List<List<(AuditLogEntry Entry, string RowKey)>> tableBatches = _tableClient is null
+            ? []
+            : BuildTableBatches(batch);
+
+        for (int attempt = 1; attempt <= 3; attempt++)
         {
             try
             {
-                var byPartition = batch.GroupBy(b => b.QueryDate);
-                foreach (var partitionGroup in byPartition)
+                if (_blobContainer is not null && blobName is not null && blobPayload is not null)
                 {
-                    var transactions = new List<TableTransactionAction>(100);
-                    var seenRowKeys = new HashSet<string>(StringComparer.Ordinal);
+                    var blob = _blobContainer.GetBlobClient(blobName);
+                    await blob.UploadAsync(blobPayload, overwrite: true, ct);
+                }
 
-                    foreach (var item in partitionGroup)
+                if (_tableClient is not null)
+                {
+                    foreach (List<(AuditLogEntry Entry, string RowKey)> rows in tableBatches)
                     {
-                        string rowKey = item.RequestId;
-                        if (!seenRowKeys.Add(rowKey))
+                        var actions = new List<TableTransactionAction>(rows.Count);
+                        foreach ((AuditLogEntry entry, string rowKey) in rows)
                         {
-                            rowKey = $"{item.RequestId}_{Guid.NewGuid():N}";
+                            actions.Add(new TableTransactionAction(
+                                TableTransactionActionType.UpsertReplace,
+                                CreateTableEntity(entry, rowKey)));
                         }
 
-                        var entity = new TableEntity(item.QueryDate, rowKey)
-                        {
-                            { "TimestampUtc", item.TimestampUtc },
-                            { "Identifier", item.Identifier },
-                            { "BankAccount", item.BankAccount },
-                            { "AccountAssigned", item.AccountAssigned },
-                            { "Source", item.Source }
-                        };
-
-                        transactions.Add(new TableTransactionAction(TableTransactionActionType.UpsertReplace, entity));
-
-                        if (transactions.Count == 100)
-                        {
-                            await _tableClient.SubmitTransactionAsync(transactions, ct);
-                            transactions.Clear();
-                            seenRowKeys.Clear();
-                        }
-                    }
-
-                    if (transactions.Count > 0)
-                    {
-                        await _tableClient.SubmitTransactionAsync(transactions, ct);
-                        transactions.Clear();
+                        await _tableClient.SubmitTransactionAsync(actions, ct);
                     }
                 }
+
+                return;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                _logger.LogError(ex, "Błąd podczas zapisu paczki logów audytowych do Azure Table Storage.");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                if (attempt < 3)
+                {
+                    _logger.LogWarning(ex, "Nie udało się zapisać paczki audytu; ponowienie {Attempt}/3.", attempt);
+                    await Task.Delay(TimeSpan.FromMilliseconds(attempt == 1 ? 200 : 500), ct);
+                    continue;
+                }
+
+                RecordStorageFailure(batch.Count, ex);
             }
         }
     }
 
-    private async Task DrainRemainingLogsAsync()
+    private static List<List<(AuditLogEntry Entry, string RowKey)>> BuildTableBatches(List<AuditLogEntry> batch)
     {
-        try
+        var result = new List<List<(AuditLogEntry Entry, string RowKey)>>();
+        foreach (var partitionGroup in batch.GroupBy(entry => entry.QueryDate, StringComparer.Ordinal))
         {
-            var drainBatch = new List<AuditLogEntry>(500);
-            while (_channel.Reader.TryRead(out var entry))
+            var seenRowKeys = new HashSet<string>(StringComparer.Ordinal);
+            var rows = new List<(AuditLogEntry Entry, string RowKey)>();
+            foreach (AuditLogEntry entry in partitionGroup)
             {
-                drainBatch.Add(entry);
-                if (drainBatch.Count >= 500)
-                {
-                    await FlushBatchAsync(drainBatch, CancellationToken.None);
-                    drainBatch.Clear();
-                }
+                string rowKey = entry.RequestId;
+                int suffix = 0;
+                while (!seenRowKeys.Add(rowKey))
+                    rowKey = $"{entry.RequestId}_{++suffix}";
+                rows.Add((entry, rowKey));
             }
 
-            if (drainBatch.Count > 0)
+            for (int offset = 0; offset < rows.Count; offset += 100)
             {
-                await FlushBatchAsync(drainBatch, CancellationToken.None);
-                drainBatch.Clear();
+                result.Add(rows.GetRange(offset, Math.Min(100, rows.Count - offset)));
             }
         }
-        catch (Exception ex)
+
+        return result;
+    }
+
+    private static TableEntity CreateTableEntity(AuditLogEntry item, string rowKey)
+    {
+        var entity = new TableEntity(item.QueryDate, rowKey)
         {
-            _logger.LogError(ex, "Błąd podczas opróżniania resztek bufora kanału audytowego (Graceful Drain).");
+            { "TimestampUtc", item.TimestampUtc },
+            { "Identifier", item.Identifier },
+            { "BankAccount", item.BankAccount },
+            { "AccountAssigned", item.AccountAssigned },
+            { "Source", item.Source }
+        };
+        if (item.Operation is not null)
+            entity["Operation"] = item.Operation;
+        if (item.StatusCode is int statusCode)
+            entity["StatusCode"] = statusCode;
+        if (item.MfRequestId is not null)
+            entity["MfRequestId"] = item.MfRequestId;
+        return entity;
+    }
+
+    private async Task DrainRemainingLogsAsync(List<AuditLogEntry> pendingBatch)
+    {
+        using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var drainBatch = new List<AuditLogEntry>(500);
+        drainBatch.AddRange(pendingBatch);
+        pendingBatch.Clear();
+
+        while (true)
+        {
+            if (drainBatch.Count == 0)
+            {
+                if (!_channel.Reader.TryRead(out AuditLogEntry firstEntry))
+                    break;
+                drainBatch.Add(firstEntry);
+            }
+
+            while (drainBatch.Count < 500 && _channel.Reader.TryRead(out AuditLogEntry entry))
+                drainBatch.Add(entry);
+
+            try
+            {
+                await FlushBatchAsync(drainBatch, drainTimeout.Token);
+            }
+            catch (Exception ex)
+            {
+                RecordStorageFailure(drainBatch.Count, ex);
+            }
+            drainBatch.Clear();
+
+            if (drainTimeout.IsCancellationRequested)
+                break;
         }
+
+        long remaining = 0;
+        while (_channel.Reader.TryRead(out _))
+            remaining++;
+        if (remaining > 0)
+        {
+            Interlocked.Add(ref _failedStorageEntryCount, remaining);
+            _logger.LogError("Zamknięcie kanału audytowego przerwało zapis {LostEntryCount} dodatkowych wpisów.", remaining);
+        }
+    }
+
+    private void RecordStorageFailure(int count, Exception? exception)
+    {
+        if (count <= 0)
+            return;
+
+        long failed = Interlocked.Add(ref _failedStorageEntryCount, count);
+        _logger.LogError(exception,
+            "Trwały zapis audytu nie powiódł się dla {BatchEntryCount} wpisów. Łączna liczba wpisów bez potwierdzonego zapisu: {FailedStorageEntryCount}.",
+            count,
+            failed);
     }
 }

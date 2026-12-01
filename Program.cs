@@ -6,9 +6,11 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using WhiteListApi.Configuration;
 using WhiteListApi.Core;
+using WhiteListApi.Endpoints;
 using WhiteListApi.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+var mfApiProxyOptions = MfApiProxyOptions.Load(builder.Configuration);
 
 // 1. Kestrel & Bezpieczeństwo wejścia
 builder.WebHost.ConfigureKestrel(options =>
@@ -22,24 +24,25 @@ builder.WebHost.ConfigureKestrel(options =>
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
     options.KnownIPNetworks.Clear();
     options.KnownProxies.Clear();
 });
 
-// 3. Cache dla zapytań Fallback MF (limit 10 000 wpisów, ochrona RAM i limitu 5000 zapytań MF)
+// 3. Cache fallbacku MF: limit przybliżony uwzględnia rozmiar tekstu JSON w pamięci.
 builder.Services.AddMemoryCache(options =>
 {
-    options.SizeLimit = 10_000;
+    options.SizeLimit = 32 * 1024 * 1024;
 });
 
 // 4. HttpClient do Fallbacku na oficjalne API MF
-string mfApiUrl = builder.Configuration["MF_API_BASE_URL"] ?? "https://wl-api.mf.gov.pl/";
 builder.Services.AddHttpClient("MfApi", client =>
 {
-    client.BaseAddress = new Uri(mfApiUrl);
-    client.Timeout = TimeSpan.FromSeconds(15);
+    client.BaseAddress = new Uri(mfApiProxyOptions.ApiBaseUrl);
+    // Each caller applies a deadline that also includes quota storage.
+    client.Timeout = Timeout.InfiniteTimeSpan;
     client.DefaultRequestHeaders.UserAgent.ParseAdd("WhiteListProxy/1.0");
-});
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 
 // 5. HttpClient do pobierania plików .7z z MF
 builder.Services.AddHttpClient("MfFlatFile", client =>
@@ -61,14 +64,41 @@ if (!string.IsNullOrEmpty(tableServiceUri))
     builder.Services.AddSingleton(_ => new TableClient(new Uri(tableServiceUri), tableName, new DefaultAzureCredential()));
 }
 
+// Osobne dzienne budżety dla metod search, check i WL2 status.
+builder.Services.AddSingleton(mfApiProxyOptions);
+builder.Services.AddSingleton(TimeProvider.System);
+if (!string.IsNullOrWhiteSpace(tableServiceUri))
+{
+    builder.Services.AddSingleton(_ => new AzureTableMfApiRequestBudgetStore(
+        new TableClient(new Uri(tableServiceUri), mfApiProxyOptions.QuotaTableName, new DefaultAzureCredential())));
+    builder.Services.AddSingleton<IMfApiRequestBudgetStore>(sp => sp.GetRequiredService<AzureTableMfApiRequestBudgetStore>());
+    builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<AzureTableMfApiRequestBudgetStore>());
+}
+else if (builder.Environment.IsDevelopment())
+{
+    builder.Services.AddSingleton<InMemoryMfApiRequestBudgetStore>();
+    builder.Services.AddSingleton<IMfApiRequestBudgetStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
+    builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
+}
+else
+{
+    builder.Services.AddSingleton<IMfApiRequestBudgetStore, UnavailableMfApiRequestBudgetStore>();
+    builder.Services.AddSingleton<InMemoryMfApiRequestBudgetStore>();
+    builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
+}
+builder.Services.AddSingleton<IMfApiRequestBudget, MfApiRequestBudget>();
+
 // 7. Usługi w tle i menedżer danych
 builder.Services.AddSingleton<AuditLogChannelService>();
+builder.Services.AddSingleton<IAuditLogSink>(sp => sp.GetRequiredService<AuditLogChannelService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AuditLogChannelService>());
+builder.Services.AddSingleton<MfApiProxyService>();
 builder.Services.AddSingleton<MultiDayWhiteListManager>();
 builder.Services.AddHostedService<WhiteListSyncBackgroundService>();
 
 // 8. Rate Limiter (Ochrona CPU/RAM + dzienne limity per klucz ładowane z konfiguracji / env vars)
 var clientQuotas = ClientQuotasConfig.LoadClientQuotas(builder.Configuration);
+builder.Services.AddSingleton<IReadOnlyDictionary<string, int>>(clientQuotas);
 
 builder.Services.AddRateLimiter(options =>
 {
@@ -103,10 +133,8 @@ builder.Services.AddRateLimiter(options =>
             if (httpContext.Request.Path.StartsWithSegments("/healthz"))
                 return RateLimitPartition.GetNoLimiter("healthz");
 
-            string clientKey = ResolveClientKey(httpContext);
-            string rawKeyPart = clientKey.StartsWith("key:") ? clientKey[4..] : string.Empty;
-
-            if (string.IsNullOrEmpty(rawKeyPart) || !clientQuotas.TryGetValue(rawKeyPart, out int dailyLimit))
+            string clientKey = ClientRateLimitKeyResolver.Resolve(httpContext, clientQuotas);
+            if (!clientKey.StartsWith("key:", StringComparison.Ordinal))
             {
                 return RateLimitPartition.GetFixedWindowLimiter(clientKey, _ => new FixedWindowRateLimiterOptions
                 {
@@ -117,28 +145,24 @@ builder.Services.AddRateLimiter(options =>
                 });
             }
 
-            return RateLimitPartition.GetFixedWindowLimiter(rawKeyPart, _ => new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = dailyLimit,
-                Window = TimeSpan.FromDays(1),
-                QueueLimit = 0,
-                AutoReplenishment = true
-            });
+            return RateLimitPartition.GetNoLimiter(clientKey);
         })
     );
 });
 
 var app = builder.Build();
 
-app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment())
+    app.UseForwardedHeaders();
 app.UseRouting();
 app.UseRateLimiter();
+app.UseMiddleware<ClientQuotaMiddleware>();
 
 // Strefa czasowa dla Polski
 TimeZoneInfo polandTz = TimeZoneInfo.TryFindSystemTimeZoneById("Europe/Warsaw", out var tz) ? tz : TimeZoneInfo.Local;
 
 // Endpoint diagnostyczny /healthz (Readiness & Liveness probe dla Azure Container Apps)
-app.MapGet("/healthz", (MultiDayWhiteListManager manager) =>
+app.MapGet("/healthz", (MultiDayWhiteListManager manager, AuditLogChannelService auditLog) =>
 {
     string[] loadedDates = manager.GetLoadedDates();
     bool isReady = loadedDates.Length > 0;
@@ -147,6 +171,8 @@ app.MapGet("/healthz", (MultiDayWhiteListManager manager) =>
         status = isReady ? "Healthy" : "Starting",
         loadedDates,
         memoryAllocatedMb = Math.Round(GC.GetTotalMemory(false) / (1024.0 * 1024.0), 2),
+        auditDroppedEntryCount = auditLog.DroppedEntryCount,
+        auditFailedStorageEntryCount = auditLog.FailedStorageEntryCount,
         machineTime = DateTime.UtcNow.ToString("o")
     };
 
@@ -194,22 +220,8 @@ app.MapGet("/api/check/regon/{regon}/bank-account/{bankAccount}",
     (string regon, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct)
         => checkHandler(regon, bankAccount, date, "regon", mgr, ct));
 
-app.Run();
+app.MapMfApiProxyEndpoints();
 
-static string ResolveClientKey(HttpContext ctx)
-{
-    var path = ctx.Request.Path;
-    if (path.StartsWithSegments("/k", out var remaining))
-    {
-        var segments = remaining.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments is { Length: > 0 } && !string.IsNullOrEmpty(segments[0]))
-            return $"key:{segments[0]}";
-    }
-    if (ctx.Request.RouteValues.TryGetValue("apiKey", out var rk) && rk is string s && !string.IsNullOrEmpty(s))
-        return $"key:{s}";
-    if (ctx.Request.Query.TryGetValue("apiKey", out var qk) && !string.IsNullOrEmpty(qk))
-        return $"key:{qk}";
-    return $"ip:{ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
-}
+app.Run();
 
 public partial class Program { }

@@ -35,11 +35,13 @@ public class MultiDayWhiteListManagerTests
 
             var cache = new MemoryCache(new MemoryCacheOptions());
             var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+            var budget = new StubMfApiRequestBudget(true);
             using var manager = new MultiDayWhiteListManager(
                 new DummyHttpClientFactory(),
                 cache,
                 auditService,
-                NullLogger<MultiDayWhiteListManager>.Instance);
+                NullLogger<MultiDayWhiteListManager>.Instance,
+                budget);
 
             manager.RegisterOrUpdateDay(dateIso, tempBin, 10, []);
 
@@ -54,6 +56,7 @@ public class MultiDayWhiteListManagerTests
             dynamic val = okResult.Value;
             string assigned = val.result.accountAssigned;
             Assert.Equal("TAK", assigned);
+            Assert.Equal(0, budget.CallCount);
         }
         finally
         {
@@ -70,7 +73,8 @@ public class MultiDayWhiteListManagerTests
             new DummyHttpClientFactory(),
             cache,
             auditService,
-            NullLogger<MultiDayWhiteListManager>.Instance);
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            new StubMfApiRequestBudget(true));
 
         DateTime today = new DateTime(2026, 10, 14);
 
@@ -137,7 +141,8 @@ public class MultiDayWhiteListManagerTests
             new DummyHttpClientFactory(),
             cache,
             auditService,
-            NullLogger<MultiDayWhiteListManager>.Instance);
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            new StubMfApiRequestBudget(true));
 
         DateTime today = new DateTime(2026, 10, 14);
         string tempBinFourDaysAgo = CreateDummyBin();
@@ -175,22 +180,28 @@ public class MultiDayWhiteListManagerTests
         var clientFactory = new MockHttpClientFactory(new HttpClient(fakeHandler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
         var cache = new MemoryCache(new MemoryCacheOptions());
         var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        var budget = new StubMfApiRequestBudget(true);
         using var manager = new MultiDayWhiteListManager(
             clientFactory,
             cache,
             auditService,
-            NullLogger<MultiDayWhiteListManager>.Instance);
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            budget);
 
         // 1. Pierwsze zapytanie - wywołanie MF i zapis do cache
         var result1 = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
         var contentResult1 = Assert.IsAssignableFrom<IContentTypeHttpResult>(result1);
         Assert.Equal(200, (result1 as IStatusCodeHttpResult)?.StatusCode);
         Assert.Equal(1, fakeHandler.CallCount);
+        Assert.Equal(1, budget.CallCount);
+        Assert.Equal(MfApiRequestCategory.Check, budget.LastCategory);
 
         // 2. Drugie zapytanie - powinno trafić w cache (CallCount nadal 1), ale również przejść poprawnie
         var result2 = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
         Assert.Equal(200, (result2 as IStatusCodeHttpResult)?.StatusCode);
         Assert.Equal(1, fakeHandler.CallCount);
+        Assert.Equal(1, budget.CallCount);
+        Assert.Equal(MfApiRequestCategory.Check, budget.LastCategory);
     }
 
     [Fact]
@@ -210,11 +221,13 @@ public class MultiDayWhiteListManagerTests
         var clientFactory = new MockHttpClientFactory(new HttpClient(fakeHandler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
         var cache = new MemoryCache(new MemoryCacheOptions());
         var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        var budget = new StubMfApiRequestBudget(true);
         using var manager = new MultiDayWhiteListManager(
             clientFactory,
             cache,
             auditService,
-            NullLogger<MultiDayWhiteListManager>.Instance);
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            budget);
 
         string dummyBin = CreateDummyBin();
         try
@@ -228,6 +241,7 @@ public class MultiDayWhiteListManagerTests
 
             Assert.Equal(200, (result as IStatusCodeHttpResult)?.StatusCode);
             Assert.Equal(1, fakeHandler.CallCount);
+            Assert.Equal(1, budget.CallCount);
         }
         finally
         {
@@ -251,6 +265,68 @@ public class MultiDayWhiteListManagerTests
     private class MockHttpClientFactory(HttpClient client) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => client;
+    }
+
+    [Fact]
+    public async Task CheckAccountAsync_Returns429WithoutMfCall_WhenBudgetIsExhausted()
+    {
+        var fakeHandler = new FakeHttpMessageHandler("{}", System.Net.HttpStatusCode.OK);
+        var clientFactory = new MockHttpClientFactory(new HttpClient(fakeHandler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        var budget = new StubMfApiRequestBudget(false);
+        using var manager = new MultiDayWhiteListManager(
+            clientFactory,
+            cache,
+            auditService,
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            budget);
+
+        var result = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
+
+        Assert.Equal(StatusCodes.Status429TooManyRequests, (result as IStatusCodeHttpResult)?.StatusCode);
+        Assert.Equal(1, budget.CallCount);
+        Assert.Equal(0, fakeHandler.CallCount);
+    }
+
+    [Fact]
+    public async Task CheckAccountAsync_Returns503WithoutMfCall_WhenBudgetStoreIsUnavailable()
+    {
+        var fakeHandler = new FakeHttpMessageHandler("{}", System.Net.HttpStatusCode.OK);
+        var clientFactory = new MockHttpClientFactory(new HttpClient(fakeHandler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        using var manager = new MultiDayWhiteListManager(
+            clientFactory,
+            cache,
+            auditService,
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            new ThrowingMfApiRequestBudget());
+
+        var result = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
+
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, (result as IStatusCodeHttpResult)?.StatusCode);
+        Assert.Equal(0, fakeHandler.CallCount);
+    }
+
+    private sealed class StubMfApiRequestBudget(bool allowed) : IMfApiRequestBudget
+    {
+        public int CallCount { get; private set; }
+        public MfApiRequestCategory? LastCategory { get; private set; }
+
+        public ValueTask<bool> TryAcquireAsync(MfApiRequestCategory category, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            CallCount++;
+            LastCategory = category;
+            return ValueTask.FromResult(allowed);
+        }
+    }
+
+    private sealed class ThrowingMfApiRequestBudget : IMfApiRequestBudget
+    {
+        public ValueTask<bool> TryAcquireAsync(MfApiRequestCategory category, CancellationToken ct)
+            => ValueTask.FromException<bool>(new MfApiRequestBudgetUnavailableException("unavailable"));
     }
 
     private class FakeHttpMessageHandler(string responseBody, System.Net.HttpStatusCode statusCode) : HttpMessageHandler
