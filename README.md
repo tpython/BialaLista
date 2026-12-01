@@ -86,6 +86,7 @@ GET /k/{apiKey}/api/check/nip/{nip}/bank-account/{bankAccount}?date=YYYY-MM-DD
 * **Parametry query:**
   - `date` *(opcjonalny)* – data weryfikacji w formacie `YYYY-MM-DD` (domyślnie: bieżąca data wg czasu polskiego `Europe/Warsaw`).
   - `apiKey` *(opcjonalny)* – alternatywny sposób przekazania klucza klienta w query stringu (`?apiKey=...`).
+  - `fallbackToNipOnly` *(opcjonalny, domyślnie `false`)* – dla lokalnego pliku płaskiego po braku trafienia dla rachunku i jego masek sprawdza dodatkowo skrót samego NIP-u. Działa na trasach NIP; nie zmienia odpowiedzi z fallbacku MF.
 
 #### Przykłady żądań:
 ```bash
@@ -100,6 +101,9 @@ curl -X GET "http://localhost:8080/k/klucz-klienta-standard/api/check/nip/526025
 
 # 4. Z kluczem klienta w parametrze query
 curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/02102010260000140201648043?apiKey=klucz-klienta-standard"
+
+# 5. Opcjonalne sprawdzenie skrótu samego NIP-u po braku trafienia dla rachunku
+curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/02102010260000140201648043?fallbackToNipOnly=true"
 ```
 
 #### Przykład odpowiedzi (200 OK):
@@ -115,6 +119,21 @@ curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/0210201
 
 * `accountAssigned`: `"TAK"` (rachunek figuruje na Białej Liście) lub `"NIE"` (brak powiązania).
 * `requestId`: unikalny identyfikator zapytania służący jako dowód należytej staranności w celach audytowych.
+
+Gdy `fallbackToNipOnly=true` i odpowiedź pochodzi z lokalnego snapshotu, wynik zawiera dodatkowe pole `lookupMatch`:
+
+```json
+{
+  "result": {
+    "accountAssigned": "NIE",
+    "requestDateTime": "14-10-2026 19:30:15",
+    "requestId": "a7b3c2e1f4094d128b",
+    "lookupMatch": "NIP_ONLY"
+  }
+}
+```
+
+`lookupMatch` przyjmuje wartości `ACCOUNT` (podany rachunek lub jego maska), `NIP_ONLY` (NIP występuje w pliku bez rachunku) albo `NONE` (brak trafienia). Trafienie `NIP_ONLY` nie potwierdza przypisania podanego rachunku, więc `accountAssigned` pozostaje `NIE`. Jeśli lokalny snapshot nie jest dostępny, działa dotychczasowy fallback do MF i jego odpowiedź nie zawiera `lookupMatch`.
 
 W audycie `check` identyfikator lokalny jest inny niż `requestId` zwrócony przez MF. Dzięki temu wielokrotne odpowiedzi z cache nie nadpisują wiersza Table; identyfikator MF jest zachowany w polu `MfRequestId`.
 

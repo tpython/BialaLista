@@ -180,8 +180,8 @@ app.MapGet("/healthz", (MultiDayWhiteListManager manager, AuditLogChannelService
 }).DisableRateLimiting();
 
 // Wspólny handler dla NIP i REGON zgodny z kodami błędów Ministerstwa Finansów
-Func<string, string, string?, string, MultiDayWhiteListManager, CancellationToken, Task<IResult>> checkHandler =
-    async (identifier, bankAccount, date, idType, manager, ct) =>
+Func<string, string, string?, string, bool, MultiDayWhiteListManager, CancellationToken, Task<IResult>> checkHandler =
+    async (identifier, bankAccount, date, idType, fallbackToNipOnly, manager, ct) =>
     {
         if (idType == "nip" && !PolishIdentifiersValidator.IsValidNip(identifier))
             return Results.BadRequest(new { code = "WL-113", message = "Niepoprawny numer NIP (błędna suma kontrolna lub format)." });
@@ -199,26 +199,28 @@ Func<string, string, string?, string, MultiDayWhiteListManager, CancellationToke
         if (!DateOnly.TryParseExact(targetDateIso, "yyyy-MM-dd", out _))
             return Results.BadRequest(new { code = "WL-111", message = "Niepoprawny format daty (wymagany format YYYY-MM-DD)." });
 
-        return await manager.CheckAccountAsync(identifier, bankAccount, targetDateIso, idType, ct);
+        return await manager.CheckAccountAsync(identifier, bankAccount, targetDateIso, idType, ct, fallbackToNipOnly);
     };
 
 // Trasy NIP
 app.MapGet("/k/{apiKey}/api/check/nip/{nip}/bank-account/{bankAccount}",
-    (string apiKey, string nip, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct)
-        => checkHandler(nip, bankAccount, date, "nip", mgr, ct));
+    (string apiKey, string nip, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct,
+        [FromQuery] bool fallbackToNipOnly = false)
+        => checkHandler(nip, bankAccount, date, "nip", fallbackToNipOnly, mgr, ct));
 
 app.MapGet("/api/check/nip/{nip}/bank-account/{bankAccount}",
-    (string nip, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct)
-        => checkHandler(nip, bankAccount, date, "nip", mgr, ct));
+    (string nip, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct,
+        [FromQuery] bool fallbackToNipOnly = false)
+        => checkHandler(nip, bankAccount, date, "nip", fallbackToNipOnly, mgr, ct));
 
 // Trasy REGON
 app.MapGet("/k/{apiKey}/api/check/regon/{regon}/bank-account/{bankAccount}",
     (string apiKey, string regon, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct)
-        => checkHandler(regon, bankAccount, date, "regon", mgr, ct));
+        => checkHandler(regon, bankAccount, date, "regon", false, mgr, ct));
 
 app.MapGet("/api/check/regon/{regon}/bank-account/{bankAccount}",
     (string regon, string bankAccount, [FromQuery] string? date, MultiDayWhiteListManager mgr, CancellationToken ct)
-        => checkHandler(regon, bankAccount, date, "regon", mgr, ct));
+        => checkHandler(regon, bankAccount, date, "regon", false, mgr, ct));
 
 app.MapMfApiProxyEndpoints();
 

@@ -100,20 +100,36 @@ public sealed class MultiDayWhiteListManager : IDisposable
         }
     }
 
-    public async Task<IResult> CheckAccountAsync(string identifier, string bankAccount, string dateIso, string idType, CancellationToken ct)
+    public async Task<IResult> CheckAccountAsync(
+        string identifier,
+        string bankAccount,
+        string dateIso,
+        string idType,
+        CancellationToken ct,
+        bool fallbackToNipOnly = false)
     {
         string rawDate = dateIso.Replace("-", "");
-        // Plik płaski MF zawiera wyłącznie skróty generowane dla numerów NIP (Data + NIP + NRB).
+        // Plik płaski MF zawiera skróty dla NIP z rachunkiem (Data + NIP + NRB) i bez rachunku (Data + NIP).
         // Zapytania dla numeru REGON nie mogą być sprawdzane w pliku płaskim i trafiają bezpośrednio do Fallbacku MF API.
         if (idType.Equals("nip", StringComparison.OrdinalIgnoreCase) && _snapshots.TryGetValue(rawDate, out DaySnapshot? snapshot))
         {
             try
             {
                 UInt128 hash = WhiteListHasher.ComputeTruncatedHash(rawDate, identifier, bankAccount, snapshot.BinaryStore.Iterations);
-                bool isAssigned = snapshot.BinaryStore.ContainsHash(hash);
-                if (!isAssigned) isAssigned = snapshot.MaskMatcher.TryMatchAnyMask(rawDate, identifier, bankAccount, snapshot.BinaryStore);
+                bool accountMatched = snapshot.BinaryStore.ContainsHash(hash);
+                if (!accountMatched)
+                    accountMatched = snapshot.MaskMatcher.TryMatchAnyMask(rawDate, identifier, bankAccount, snapshot.BinaryStore);
 
-                string assignedStr = isAssigned ? "TAK" : "NIE";
+                bool nipOnlyMatched = false;
+                if (!accountMatched && fallbackToNipOnly)
+                {
+                    UInt128 nipOnlyHash = WhiteListHasher.ComputeTruncatedHash(
+                        rawDate, identifier, ReadOnlySpan<char>.Empty, snapshot.BinaryStore.Iterations);
+                    nipOnlyMatched = snapshot.BinaryStore.ContainsHash(nipOnlyHash);
+                }
+
+                string assignedStr = accountMatched ? "TAK" : "NIE";
+                string lookupMatch = accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE";
                 string reqId = Guid.NewGuid().ToString("N")[..18];
 
                 DateTime nowInPoland = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _polandTz);
@@ -121,6 +137,20 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
                 _auditChannel.Enqueue(new AuditLogEntry(
                     reqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN"));
+
+                if (fallbackToNipOnly)
+                {
+                    return Results.Ok(new
+                    {
+                        result = new
+                        {
+                            accountAssigned = assignedStr,
+                            requestDateTime = reqDateFormatted,
+                            requestId = reqId,
+                            lookupMatch
+                        }
+                    });
+                }
 
                 return Results.Ok(new
                 {
