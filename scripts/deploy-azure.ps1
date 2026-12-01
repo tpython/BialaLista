@@ -16,14 +16,16 @@ param(
     [string]$StorageAccount = '',
     [string]$BlobContainerName = 'whitelist',
     [string]$AuditTableName = 'whitelistAudit',
-    [string]$ClientQuotas = 'erp-standard:5000,erp-premium:50000',
+    [string]$ClientQuotas = $env:CLIENT_QUOTAS,
     [ValidateSet('source', 'image', 'build-image')][string]$DeployMode = 'source',
     [string]$AcrName = '',
     [string]$AcrResourceGroup = '',
     [string]$Image = '',
     [string]$ImageTag = '',
     [string]$DockerHubUsername = $env:DOCKERHUB_USERNAME,
-    [string]$DockerHubToken = $env:DOCKERHUB_TOKEN
+    [string]$DockerHubToken = $env:DOCKERHUB_TOKEN,
+    [string]$TrustedProxyIps = $env:TRUSTED_PROXY_IPS,
+    [string]$TrustedProxyNetworks = $env:TRUSTED_PROXY_NETWORKS
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +58,12 @@ function Get-AzValue {
 
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     throw 'Nie znaleziono Azure CLI (az).'
+}
+if ([string]::IsNullOrWhiteSpace($TrustedProxyIps) -and [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
+    throw 'Podaj -TrustedProxyIps lub -TrustedProxyNetworks dla zewnętrznego ingressu ACA, aby limiter IP widział prawdziwy adres klienta.'
+}
+if ([string]::IsNullOrWhiteSpace($ClientQuotas)) {
+    throw 'Podaj -ClientQuotas z co najmniej jednym kluczem klienta i dziennym limitem.'
 }
 
 if ([string]::IsNullOrWhiteSpace($StorageAccount)) {
@@ -190,14 +198,22 @@ if ([string]::IsNullOrWhiteSpace($storageId)) {
 }
 
 Write-Host '[3/6] Blob Container i Table Storage...' -ForegroundColor Yellow
-Invoke-AzChecked 'Tworzenie kontenera Blob' @(
-    'storage', 'container', 'create', '--name', $BlobContainerName,
-    '--account-name', $StorageAccount, '--auth-mode', 'login', '-o', 'none'
-)
-Invoke-AzChecked 'Tworzenie tabeli audytu' @(
-    'storage', 'table', 'create', '--name', $AuditTableName,
-    '--account-name', $StorageAccount, '--auth-mode', 'login', '-o', 'none'
-)
+try {
+    Invoke-AzChecked 'Tworzenie kontenera Blob' @(
+        'storage', 'container', 'create', '--name', $BlobContainerName,
+        '--account-name', $StorageAccount, '--auth-mode', 'login', '-o', 'none'
+    )
+} catch {
+    throw "Nie można utworzyć kontenera Blob. Operator wdrażający musi mieć rolę Storage Blob Data Contributor na koncie $StorageAccount. $($_.Exception.Message)"
+}
+try {
+    Invoke-AzChecked 'Tworzenie tabeli audytu' @(
+        'storage', 'table', 'create', '--name', $AuditTableName,
+        '--account-name', $StorageAccount, '--auth-mode', 'login', '-o', 'none'
+    )
+} catch {
+    throw "Nie można utworzyć tabeli audytu. Operator wdrażający musi mieć rolę Storage Table Data Contributor na koncie $StorageAccount. $($_.Exception.Message)"
+}
 
 Write-Host '[4/6] Container Apps Environment...' -ForegroundColor Yellow
 # Wykorzystujemy ARM zamiast filtrowac liste przez zapytanie JMESPath z nazwa.
@@ -222,7 +238,21 @@ Write-Host '[5/6] Budowanie obrazu / wdrazanie aplikacji...' -ForegroundColor Ye
 $rootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 if ($DeployMode -eq 'source') {
-    Invoke-AzChecked 'Budowanie i wdrazanie aplikacji ze zrodel' @(
+    $sourceEnvVars = @(
+        "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
+        "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
+        "AUDIT_TABLE_NAME=$AuditTableName",
+        "CLIENT_QUOTAS=$ClientQuotas",
+        'TZ=Europe/Warsaw',
+        'DOTNET_GCHeapHardLimit=0x20000000'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TrustedProxyIps)) {
+        $sourceEnvVars += "TRUSTED_PROXY_IPS=$TrustedProxyIps"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
+        $sourceEnvVars += "TRUSTED_PROXY_NETWORKS=$TrustedProxyNetworks"
+    }
+    Invoke-AzChecked 'Budowanie i wdrazanie aplikacji ze zrodel' (@(
         'containerapp', 'up',
         '--name', $ContainerAppName,
         '--resource-group', $ResourceGroup,
@@ -231,14 +261,8 @@ if ($DeployMode -eq 'source') {
         '--source', $rootDir,
         '--target-port', '8080',
         '--ingress', 'external',
-        '--env-vars',
-            "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-            "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-            "AUDIT_TABLE_NAME=$AuditTableName",
-            "CLIENT_QUOTAS=$ClientQuotas",
-            'TZ=Europe/Warsaw',
-            'DOTNET_GCHeapHardLimit=0x30000000'
-    )
+        '--env-vars'
+    ) + $sourceEnvVars)
 } else {
     if ($DeployMode -eq 'build-image') {
         $existingAcr = az acr show --name $AcrName --resource-group $AcrResourceGroup --query name -o tsv 2>$null
@@ -304,7 +328,7 @@ if ($DeployMode -eq 'source') {
             "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
             "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
             "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x30000000'
+            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000'
         )
     } else {
         Invoke-AzChecked 'Utworzenie aplikacji z obrazem ACR' @(
@@ -317,7 +341,7 @@ if ($DeployMode -eq 'source') {
             "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
             "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
             "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x30000000', '-o', 'none'
+            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000', '-o', 'none'
         )
     }
     } else {
@@ -346,7 +370,7 @@ if ($DeployMode -eq 'source') {
                 "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
                 "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
                 "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x30000000'
+                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000'
             )
         } else {
             $createArguments = @(
@@ -359,7 +383,7 @@ if ($DeployMode -eq 'source') {
                 "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
                 "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
                 "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x30000000', '-o', 'none'
+                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000', '-o', 'none'
             )
             Invoke-AzChecked 'Utworzenie aplikacji z obrazem Docker Hub' $createArguments
         }
@@ -413,16 +437,27 @@ foreach ($role in $roleNames) {
 
 # Aktualizacja limitow zasobow po przypisaniu uprawnien tworzy nowa rewizje.
 # Samo nadanie RBAC moze wymagac czasu na propagacje.
-Invoke-AzChecked 'Konfiguracja CPU, pamieci i liczby replik' @(
+$containerUpdateArguments = @(
     'containerapp', 'update',
     '--name', $ContainerAppName,
     '--resource-group', $ResourceGroup,
     '--cpu', '0.5',
     '--memory', '1.0Gi',
     '--min-replicas', '0',
-    '--max-replicas', '2',
-    '-o', 'none'
+    '--max-replicas', '2'
 )
+$trustedProxyEnvVars = @()
+if (-not [string]::IsNullOrWhiteSpace($TrustedProxyIps)) {
+    $trustedProxyEnvVars += "TRUSTED_PROXY_IPS=$TrustedProxyIps"
+}
+if (-not [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
+    $trustedProxyEnvVars += "TRUSTED_PROXY_NETWORKS=$TrustedProxyNetworks"
+}
+if ($trustedProxyEnvVars.Count -gt 0) {
+    $containerUpdateArguments += @('--set-env-vars') + $trustedProxyEnvVars
+}
+$containerUpdateArguments += '-o', 'none'
+Invoke-AzChecked 'Konfiguracja CPU, pamieci, replik i zaufanych proxy' $containerUpdateArguments
 
 $fqdn = Get-AzValue 'Pobieranie adresu aplikacji' @(
     'containerapp', 'show',

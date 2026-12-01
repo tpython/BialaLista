@@ -13,8 +13,10 @@ env:
   LOCATION: polandcentral
   TABLE_STORAGE_URI: ${{ vars.TABLE_STORAGE_URI }}
   BLOB_STORAGE_URI: ${{ vars.BLOB_STORAGE_URI }}
-  AUDIT_TABLE_NAME: ${{ vars.AUDIT_TABLE_NAME || 'whitelist_audit' }}
-  CLIENT_QUOTAS: ${{ vars.CLIENT_QUOTAS || 'klucz-klienta-standard:1000,klucz-klienta-premium:50000' }}
+  AUDIT_TABLE_NAME: ${{ vars.AUDIT_TABLE_NAME || 'whitelistAudit' }}
+  CLIENT_QUOTAS: ${{ secrets.CLIENT_QUOTAS }}
+  TRUSTED_PROXY_IPS: ${{ vars.TRUSTED_PROXY_IPS }}
+  TRUSTED_PROXY_NETWORKS: ${{ vars.TRUSTED_PROXY_NETWORKS }}
 
 jobs:
   test-and-deploy:
@@ -40,6 +42,14 @@ jobs:
             echo "Set the TABLE_STORAGE_URI GitHub repository variable before deploying." >&2
             exit 1
           fi
+          if [[ -z "$CLIENT_QUOTAS" ]]; then
+            echo "Set the CLIENT_QUOTAS GitHub Actions secret before deploying." >&2
+            exit 1
+          fi
+          if [[ -z "$TRUSTED_PROXY_IPS" && -z "$TRUSTED_PROXY_NETWORKS" ]]; then
+            echo "Set TRUSTED_PROXY_IPS or TRUSTED_PROXY_NETWORKS for the Azure Container Apps ingress." >&2
+            exit 1
+          fi
 
       - name: Azure Login (OIDC)
         uses: azure/login@v2
@@ -55,10 +65,16 @@ jobs:
             "AUDIT_TABLE_NAME=$AUDIT_TABLE_NAME"
             "CLIENT_QUOTAS=$CLIENT_QUOTAS"
             "TZ=Europe/Warsaw"
-            "DOTNET_GCHeapHardLimit=0x30000000"
+            "DOTNET_GCHeapHardLimit=0x20000000"
           )
           if [[ -n "$BLOB_STORAGE_URI" ]]; then
             env_vars+=("BLOB_STORAGE_URI=$BLOB_STORAGE_URI")
+          fi
+          if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
+            env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
+          fi
+          if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
+            env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
           fi
           az containerapp up \
             --name ${{ env.CONTAINER_APP_NAME }} \
@@ -68,3 +84,10 @@ jobs:
             --ingress external \
             --target-port 8080 \
             --env-vars "${env_vars[@]}"
+          az containerapp update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --cpu 0.5 \
+            --memory 1.0Gi \
+            --min-replicas 0 \
+            --max-replicas 2

@@ -8,7 +8,7 @@ public class FlatFileMetadataValidatorTests
     [Fact]
     public void Validate_AcceptsMfIterationCount()
     {
-        FlatFileMetadataValidator.Validate(new ParsedFlatFileMetadata { Iterations = 5000 });
+        FlatFileMetadataValidator.Validate(new ParsedFlatFileMetadata { Iterations = 5000, TotalHashesCount = 1 });
     }
 
     [Theory]
@@ -20,6 +20,6 @@ public class FlatFileMetadataValidatorTests
     public void Validate_RejectsUnsupportedIterationCount(int iterations)
     {
         Assert.Throws<InvalidDataException>(() => FlatFileMetadataValidator.Validate(
-            new ParsedFlatFileMetadata { Iterations = iterations }));
+            new ParsedFlatFileMetadata { Iterations = iterations, TotalHashesCount = 1 }));
     }
 }

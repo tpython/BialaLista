@@ -2,5 +2,5 @@ namespace WhiteListApi.Services;
 
 public interface IAuditLogSink
 {
-    void Enqueue(AuditLogEntry entry);
+    bool TryEnqueue(AuditLogEntry entry);
 }

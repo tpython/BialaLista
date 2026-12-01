@@ -1,4 +1,6 @@
 using System.Threading.RateLimiting;
+using System.Diagnostics;
+using System.Net;
 using Azure.Data.Tables;
 using Azure.Identity;
 using Azure.Storage.Blobs;
@@ -6,6 +8,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using WhiteListApi.Configuration;
 using WhiteListApi.Core;
+using WhiteListApi.Diagnostics;
 using WhiteListApi.Endpoints;
 using WhiteListApi.Services;
 
@@ -25,8 +28,24 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
     options.ForwardLimit = 1;
-    options.KnownIPNetworks.Clear();
-    options.KnownProxies.Clear();
+
+    string[] trustedProxyIps = (builder.Configuration["TRUSTED_PROXY_IPS"] ?? string.Empty)
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    foreach (string value in trustedProxyIps)
+    {
+        if (!IPAddress.TryParse(value, out IPAddress? address))
+            throw new InvalidOperationException($"TRUSTED_PROXY_IPS zawiera niepoprawny adres IP: {value}.");
+        options.KnownProxies.Add(address);
+    }
+
+    string[] trustedProxyNetworks = (builder.Configuration["TRUSTED_PROXY_NETWORKS"] ?? string.Empty)
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    foreach (string value in trustedProxyNetworks)
+    {
+        if (!System.Net.IPNetwork.TryParse(value, out System.Net.IPNetwork network))
+            throw new InvalidOperationException($"TRUSTED_PROXY_NETWORKS zawiera niepoprawną sieć CIDR: {value}.");
+        options.KnownIPNetworks.Add(network);
+    }
 });
 
 // 3. Cache fallbacku MF: limit przybliżony uwzględnia rozmiar tekstu JSON w pamięci.
@@ -58,9 +77,18 @@ if (!string.IsNullOrEmpty(blobServiceUri))
 }
 
 string? tableServiceUri = builder.Configuration["TABLE_STORAGE_URI"] ?? Environment.GetEnvironmentVariable("TABLE_STORAGE_URI");
-if (!string.IsNullOrEmpty(tableServiceUri))
+if (string.IsNullOrWhiteSpace(tableServiceUri) && !builder.Environment.IsDevelopment())
 {
-    string tableName = builder.Configuration["AUDIT_TABLE_NAME"] ?? "whitelist_audit";
+    throw new InvalidOperationException(
+        "TABLE_STORAGE_URI jest wymagane poza środowiskiem Development, aby zapewnić współdzielone limity i fallback do API MF.");
+}
+
+if (!string.IsNullOrWhiteSpace(tableServiceUri))
+{
+    string tableName = AzureTableNameValidator.GetValidated(
+        builder.Configuration["AUDIT_TABLE_NAME"],
+        "whitelistAudit",
+        "AUDIT_TABLE_NAME");
     builder.Services.AddSingleton(_ => new TableClient(new Uri(tableServiceUri), tableName, new DefaultAzureCredential()));
 }
 
@@ -78,12 +106,6 @@ else if (builder.Environment.IsDevelopment())
 {
     builder.Services.AddSingleton<InMemoryMfApiRequestBudgetStore>();
     builder.Services.AddSingleton<IMfApiRequestBudgetStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
-    builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
-}
-else
-{
-    builder.Services.AddSingleton<IMfApiRequestBudgetStore, UnavailableMfApiRequestBudgetStore>();
-    builder.Services.AddSingleton<InMemoryMfApiRequestBudgetStore>();
     builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<InMemoryMfApiRequestBudgetStore>());
 }
 builder.Services.AddSingleton<IMfApiRequestBudget, MfApiRequestBudget>();
@@ -113,41 +135,18 @@ builder.Services.AddRateLimiter(options =>
         }, token);
     };
 
-    options.GlobalLimiter = PartitionedRateLimiter.CreateChained(
-        PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        // Sonda /healthz nigdy nie zużywa limitu współbieżności.
+        if (httpContext.Request.Path.StartsWithSegments("/healthz"))
+            return RateLimitPartition.GetNoLimiter("healthz");
+
+        return RateLimitPartition.GetConcurrencyLimiter("CpuRamGuard", _ => new ConcurrencyLimiterOptions
         {
-            // Sonda /healthz dla Azure Container Apps nigdy nie może być ograniczana ConcurrencyLimiterem
-            if (httpContext.Request.Path.StartsWithSegments("/healthz"))
-                return RateLimitPartition.GetNoLimiter("healthz");
-
-            return RateLimitPartition.GetConcurrencyLimiter("CpuRamGuard", _ => new ConcurrencyLimiterOptions
-            {
-                PermitLimit = 16,
-                QueueLimit = 0
-            });
-        }),
-
-        PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
-        {
-            // Sonda /healthz nie zużywa dziennego limitu zapytań
-            if (httpContext.Request.Path.StartsWithSegments("/healthz"))
-                return RateLimitPartition.GetNoLimiter("healthz");
-
-            string clientKey = ClientRateLimitKeyResolver.Resolve(httpContext, clientQuotas);
-            if (!clientKey.StartsWith("key:", StringComparison.Ordinal))
-            {
-                return RateLimitPartition.GetFixedWindowLimiter(clientKey, _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = 20,
-                    Window = TimeSpan.FromDays(1),
-                    QueueLimit = 0,
-                    AutoReplenishment = true
-                });
-            }
-
-            return RateLimitPartition.GetNoLimiter(clientKey);
-        })
-    );
+            PermitLimit = 16,
+            QueueLimit = 0
+        });
+    });
 });
 
 var app = builder.Build();
@@ -161,16 +160,21 @@ app.UseMiddleware<ClientQuotaMiddleware>();
 // Strefa czasowa dla Polski
 TimeZoneInfo polandTz = TimeZoneInfo.TryFindSystemTimeZoneById("Europe/Warsaw", out var tz) ? tz : TimeZoneInfo.Local;
 
-// Endpoint diagnostyczny /healthz (Readiness & Liveness probe dla Azure Container Apps)
+// Endpoint diagnostyczny /healthz; ingress probes ACA są domyślnie TCP, chyba że skonfigurowano własne.
 app.MapGet("/healthz", (MultiDayWhiteListManager manager, AuditLogChannelService auditLog) =>
 {
     string[] loadedDates = manager.GetLoadedDates();
     bool isReady = loadedDates.Length > 0;
+    using Process process = Process.GetCurrentProcess();
+    ContainerMemoryUsage containerMemory = ContainerMemoryUsage.Read();
     var payload = new
     {
         status = isReady ? "Healthy" : "Starting",
         loadedDates,
         memoryAllocatedMb = Math.Round(GC.GetTotalMemory(false) / (1024.0 * 1024.0), 2),
+        processWorkingSetMiB = Math.Round(process.WorkingSet64 / (1024.0 * 1024.0), 2),
+        containerMemoryCurrentMiB = ToMiB(containerMemory.CurrentBytes),
+        containerMemoryLimitMiB = ToMiB(containerMemory.LimitBytes),
         auditDroppedEntryCount = auditLog.DroppedEntryCount,
         auditFailedStorageEntryCount = auditLog.FailedStorageEntryCount,
         machineTime = DateTime.UtcNow.ToString("o")
@@ -179,27 +183,19 @@ app.MapGet("/healthz", (MultiDayWhiteListManager manager, AuditLogChannelService
     return isReady ? Results.Ok(payload) : Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable);
 }).DisableRateLimiting();
 
+static double? ToMiB(long? bytes)
+    => bytes is long value ? Math.Round(value / (1024.0 * 1024.0), 2) : null;
+
 // Wspólny handler dla NIP i REGON zgodny z kodami błędów Ministerstwa Finansów
 Func<string, string, string?, string, bool, MultiDayWhiteListManager, CancellationToken, Task<IResult>> checkHandler =
     async (identifier, bankAccount, date, idType, fallbackToNipOnly, manager, ct) =>
     {
-        if (idType == "nip" && !PolishIdentifiersValidator.IsValidNip(identifier))
-            return Results.BadRequest(new { code = "WL-113", message = "Niepoprawny numer NIP (błędna suma kontrolna lub format)." });
+        DateOnly today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, polandTz));
+        MfApiValidationError? validationError = MfApiInputValidator.ValidateCheck(identifier, idType, bankAccount, date, today);
+        if (validationError is not null)
+            return Results.BadRequest(new { code = validationError.Code, message = validationError.Message });
 
-        if (idType == "regon" && !PolishIdentifiersValidator.IsValidRegon(identifier))
-            return Results.BadRequest(new { code = "WL-114", message = "Niepoprawny numer REGON (błędna suma kontrolna lub format)." });
-
-        if (!PolishIdentifiersValidator.IsValidNrb(bankAccount))
-            return Results.BadRequest(new { code = "WL-115", message = "Niepoprawny numer rachunku bankowego NRB (błędna suma kontrolna lub format)." });
-
-        string targetDateIso = string.IsNullOrEmpty(date)
-            ? TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, polandTz).ToString("yyyy-MM-dd")
-            : date;
-
-        if (!DateOnly.TryParseExact(targetDateIso, "yyyy-MM-dd", out _))
-            return Results.BadRequest(new { code = "WL-111", message = "Niepoprawny format daty (wymagany format YYYY-MM-DD)." });
-
-        return await manager.CheckAccountAsync(identifier, bankAccount, targetDateIso, idType, ct, fallbackToNipOnly);
+        return await manager.CheckAccountAsync(identifier, bankAccount, date!, idType, ct, fallbackToNipOnly);
     };
 
 // Trasy NIP

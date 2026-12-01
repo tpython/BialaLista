@@ -81,7 +81,64 @@ public sealed class MfApiProxyEndpointsTests
     }
 
     [Fact]
-    public async Task InvalidIdentifierIsRejectedBeforeBudgetAndUpstream()
+    public async Task ModernRouteRequiresConfiguredKeyBeforeCallingMf()
+    {
+        var handler = new RecordingHandler();
+        var budget = new StubBudget(true);
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
+        builder.WebHost.UseTestServer();
+        builder.Services.AddSingleton<IMfApiRequestBudget>(budget);
+        builder.Services.AddSingleton<IClientQuotaStore>(new InMemoryMfApiRequestBudgetStore());
+        builder.Services.AddSingleton<IReadOnlyDictionary<string, int>>(
+            new Dictionary<string, int>(StringComparer.Ordinal) { ["configured-key"] = 100 });
+        builder.Services.AddSingleton<IAuditLogSink>(new RecordingAuditSink());
+        builder.Services.AddSingleton(new MfApiProxyOptions());
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddHttpClient("MfApi", client => client.BaseAddress = new Uri("https://mf.test/"))
+            .ConfigurePrimaryHttpMessageHandler(() => handler);
+        builder.Services.AddSingleton<MfApiProxyService>();
+
+        await using WebApplication app = builder.Build();
+        app.UseRouting();
+        app.UseMiddleware<ClientQuotaMiddleware>();
+        app.MapMfApiProxyEndpoints();
+        await app.StartAsync();
+        HttpClient client = app.GetTestClient();
+
+        HttpResponseMessage missingKey = await client.GetAsync($"/api/search/nip/5260250995?date={Date}");
+        Assert.Equal(HttpStatusCode.Unauthorized, missingKey.StatusCode);
+        Assert.Empty(handler.RequestUris);
+        Assert.Equal(0, budget.CallCount);
+
+        HttpResponseMessage configuredKey = await client.GetAsync(
+            $"/api/search/nip/5260250995?date={Date}&apiKey=configured-key");
+        Assert.Equal(HttpStatusCode.OK, configuredKey.StatusCode);
+        Assert.Single(handler.RequestUris);
+        Assert.Equal(1, budget.CallCount);
+    }
+
+    [Fact]
+    public async Task ForwardsMalformedBatchAndPreservesMfPerItemErrorBody()
+    {
+        const string body = "{\"result\":{\"entries\":[{\"identifier\":\"5260250994\",\"error\":{\"code\":\"WL-115\"}}]}}";
+        var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        }));
+        var audit = new RecordingAuditSink();
+        await using var app = await CreateAppAsync(handler, new StubBudget(true), audit);
+        HttpClient client = app.GetTestClient();
+
+        using HttpResponseMessage response = await client.GetAsync(
+            $"/api/search/nips/5260250995,5260250994?date={Date}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(body, await response.Content.ReadAsStringAsync());
+        Assert.Equal($"/api/search/nips/5260250995,5260250994?date={Date}", handler.RequestUris.Single().PathAndQuery);
+    }
+
+    [Fact]
+    public async Task InvalidIdentifierIsForwardedSoMfErrorContractIsPreserved()
     {
         var handler = new RecordingHandler();
         var budget = new StubBudget(true);
@@ -90,9 +147,9 @@ public sealed class MfApiProxyEndpointsTests
 
         HttpResponseMessage response = await client.GetAsync($"/api/search/nip/5260250994?date={Date}");
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Empty(handler.RequestUris);
-        Assert.Equal(0, budget.CallCount);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("/api/search/nip/5260250994?date=" + Date, handler.RequestUris.Single().PathAndQuery);
+        Assert.Equal(1, budget.CallCount);
     }
 
     private static async Task<WebApplication> CreateAppAsync(RecordingHandler handler, StubBudget budget, RecordingAuditSink audit)
@@ -127,11 +184,28 @@ public sealed class MfApiProxyEndpointsTests
     private sealed class RecordingAuditSink : IAuditLogSink
     {
         public List<AuditLogEntry> Entries { get; } = [];
-        public void Enqueue(AuditLogEntry entry) => Entries.Add(entry);
+        public bool TryEnqueue(AuditLogEntry entry)
+        {
+            Entries.Add(entry);
+            return true;
+        }
     }
 
     private sealed class RecordingHandler : HttpMessageHandler
     {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
+
+        public RecordingHandler()
+            : this((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"ok\":true}", Encoding.UTF8, "application/json")
+            }))
+        {
+        }
+
+        public RecordingHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+            => _send = send;
+
         public List<Uri> RequestUris { get; } = [];
         public List<bool> HadApiKeyHeader { get; } = [];
 
@@ -139,10 +213,7 @@ public sealed class MfApiProxyEndpointsTests
         {
             RequestUris.Add(request.RequestUri!);
             HadApiKeyHeader.Add(request.Headers.Contains("X-Api-Key"));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"ok\":true}", Encoding.UTF8, "application/json")
-            });
+            return _send(request, cancellationToken);
         }
     }
 }

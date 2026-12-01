@@ -25,19 +25,31 @@ public readonly record struct AuditLogEntry(
 
 public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
 {
-    private readonly Channel<AuditLogEntry> _channel = Channel.CreateBounded<AuditLogEntry>(
-        new BoundedChannelOptions(20_000) { FullMode = BoundedChannelFullMode.Wait });
+    private const int MaxStorageAttempts = 5;
+    private const int MaxQueryDatePropertyLength = 128;
+    private readonly Channel<AuditLogEntry> _channel;
 
     private readonly BlobContainerClient? _blobContainer;
     private readonly TableClient? _tableClient;
     private readonly ILogger<AuditLogChannelService> _logger;
-    private long _droppedEntryCount;
     private long _failedStorageEntryCount;
+    private long _droppedEntryCount;
 
     public AuditLogChannelService(
         IServiceProvider sp,
         ILogger<AuditLogChannelService> logger)
+        : this(sp, logger, channelCapacity: 20_000)
     {
+    }
+
+    internal AuditLogChannelService(
+        IServiceProvider sp,
+        ILogger<AuditLogChannelService> logger,
+        int channelCapacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channelCapacity);
+        _channel = Channel.CreateBounded<AuditLogEntry>(
+            new BoundedChannelOptions(channelCapacity) { FullMode = BoundedChannelFullMode.Wait });
         _blobContainer = sp.GetService<BlobContainerClient>();
         _tableClient = sp.GetService<TableClient>();
         _logger = logger;
@@ -46,14 +58,13 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
     public long DroppedEntryCount => Interlocked.Read(ref _droppedEntryCount);
     public long FailedStorageEntryCount => Interlocked.Read(ref _failedStorageEntryCount);
 
-    public void Enqueue(AuditLogEntry entry)
+    public bool TryEnqueue(AuditLogEntry entry)
     {
         if (_channel.Writer.TryWrite(entry))
-            return;
+            return true;
 
-        long dropped = Interlocked.Increment(ref _droppedEntryCount);
-        if (dropped == 1 || dropped % 100 == 0)
-            _logger.LogWarning("Kanał audytowy odrzucił wpisy z powodu pełnej kolejki. Łączna liczba odrzuconych wpisów: {DroppedEntryCount}.", dropped);
+        Interlocked.Increment(ref _droppedEntryCount);
+        return false;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -172,7 +183,7 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
             ? []
             : BuildTableBatches(batch);
 
-        for (int attempt = 1; attempt <= 3; attempt++)
+        for (int attempt = 1; attempt <= MaxStorageAttempts; attempt++)
         {
             try
             {
@@ -206,14 +217,17 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
             }
             catch (Exception ex)
             {
-                if (attempt < 3)
+                if (attempt < MaxStorageAttempts)
                 {
-                    _logger.LogWarning(ex, "Nie udało się zapisać paczki audytu; ponowienie {Attempt}/3.", attempt);
-                    await Task.Delay(TimeSpan.FromMilliseconds(attempt == 1 ? 200 : 500), ct);
-                    continue;
+                    _logger.LogWarning(ex, "Nie udało się zapisać paczki audytu; ponowienie {Attempt}/{MaxAttempts}.", attempt, MaxStorageAttempts);
+                    int delaySeconds = Math.Min(8, 1 << (attempt - 1));
+                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
                 }
-
-                RecordStorageFailure(batch.Count, ex);
+                else
+                {
+                    _logger.LogError(ex, "Odrzucam paczkę audytu po {Attempt} nieudanych próbach; konsument będzie kontynuował od kolejnej paczki.", attempt);
+                    throw;
+                }
             }
         }
     }
@@ -221,7 +235,7 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
     private static List<List<(AuditLogEntry Entry, string RowKey)>> BuildTableBatches(List<AuditLogEntry> batch)
     {
         var result = new List<List<(AuditLogEntry Entry, string RowKey)>>();
-        foreach (var partitionGroup in batch.GroupBy(entry => entry.QueryDate, StringComparer.Ordinal))
+        foreach (var partitionGroup in batch.GroupBy(GetAuditPartitionKey, StringComparer.Ordinal))
         {
             var seenRowKeys = new HashSet<string>(StringComparer.Ordinal);
             var rows = new List<(AuditLogEntry Entry, string RowKey)>();
@@ -245,9 +259,16 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
 
     private static TableEntity CreateTableEntity(AuditLogEntry item, string rowKey)
     {
-        var entity = new TableEntity(item.QueryDate, rowKey)
+        string queryDate = item.QueryDate ?? string.Empty;
+        bool queryDateTruncated = queryDate.Length > MaxQueryDatePropertyLength;
+        if (queryDateTruncated)
+            queryDate = queryDate[..MaxQueryDatePropertyLength];
+
+        var entity = new TableEntity(GetAuditPartitionKey(item), rowKey)
         {
             { "TimestampUtc", item.TimestampUtc },
+            { "QueryDate", queryDate },
+            { "QueryDateTruncated", queryDateTruncated },
             { "Identifier", item.Identifier },
             { "BankAccount", item.BankAccount },
             { "AccountAssigned", item.AccountAssigned },
@@ -260,6 +281,20 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
         if (item.MfRequestId is not null)
             entity["MfRequestId"] = item.MfRequestId;
         return entity;
+    }
+
+    private static string GetAuditPartitionKey(AuditLogEntry entry)
+    {
+        ReadOnlySpan<char> timestamp = entry.TimestampUtc.AsSpan();
+        return timestamp.Length >= 10
+            && DateOnly.TryParseExact(
+                timestamp[..10],
+                "yyyy-MM-dd",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out DateOnly auditDay)
+                ? auditDay.ToString("yyyyMMdd", CultureInfo.InvariantCulture)
+                : "undated";
     }
 
     private async Task DrainRemainingLogsAsync(List<AuditLogEntry> pendingBatch)

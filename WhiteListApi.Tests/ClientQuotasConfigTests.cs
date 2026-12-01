@@ -45,15 +45,25 @@ public class ClientQuotasConfigTests
     }
 
     [Fact]
-    public void LoadClientQuotas_FallsBackToDefaults_WhenEmpty()
+    public void LoadClientQuotas_ReturnsNoImplicitKeys_WhenEmpty()
     {
         IConfiguration config = new ConfigurationBuilder().Build();
 
         var quotas = ClientQuotasConfig.LoadClientQuotas(config);
 
-        Assert.True(quotas.ContainsKey("klucz-klienta-standard"));
-        Assert.True(quotas.ContainsKey("klucz-klienta-premium"));
-        Assert.Equal(1000, quotas["klucz-klienta-standard"]);
-        Assert.Equal(50000, quotas["klucz-klienta-premium"]);
+        Assert.Empty(quotas);
+    }
+
+    [Theory]
+    [InlineData("client:0")]
+    [InlineData("client:-1")]
+    [InlineData("malformed")]
+    public void LoadClientQuotas_RejectsInvalidEnvironmentEntries(string setting)
+    {
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["CLIENT_QUOTAS"] = setting })
+            .Build();
+
+        Assert.Throws<InvalidOperationException>(() => ClientQuotasConfig.LoadClientQuotas(config));
     }
 }

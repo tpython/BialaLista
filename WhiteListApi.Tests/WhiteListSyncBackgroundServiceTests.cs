@@ -7,6 +7,19 @@ using Xunit;
 public class WhiteListSyncBackgroundServiceTests
 {
     [Fact]
+    public void GetRetainedSnapshotDates_UsesTodayAndTwoPreviousWarsawDates()
+    {
+        var retained = WhiteListSyncBackgroundService.GetRetainedSnapshotDates(
+            new DateTime(2026, 3, 1, 0, 5, 0, DateTimeKind.Unspecified));
+
+        Assert.Equal(new[] { "20260227", "20260228", "20260301" }, retained.OrderBy(date => date, StringComparer.Ordinal));
+        Assert.True(WhiteListSyncBackgroundService.IsExpiredSnapshotArtifact(".suffix.bin", "20260226", retained));
+        Assert.False(WhiteListSyncBackgroundService.IsExpiredSnapshotArtifact(".suffix.bin", "20260227", retained));
+        Assert.True(WhiteListSyncBackgroundService.IsExpiredSnapshotArtifact(".blob-pending", "20260226", retained));
+        Assert.False(WhiteListSyncBackgroundService.IsExpiredSnapshotArtifact(".suffix.bin.tmp", "20260226", retained));
+    }
+
+    [Fact]
     public async Task DownloadFlatFileArchiveAsync_DeadlineCoversBodyRead()
     {
         string path = Path.GetTempFileName();

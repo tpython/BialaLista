@@ -25,14 +25,21 @@ public sealed class ClientQuotaMiddleware(
         }
 
         string partitionKey = ClientRateLimitKeyResolver.Resolve(context, clientQuotas);
-        if (!partitionKey.StartsWith("key:", StringComparison.Ordinal))
+        bool isConfiguredClient = partitionKey.StartsWith("key:", StringComparison.Ordinal);
+        bool keyRequired = context.GetEndpoint()?.Metadata.GetMetadata<ClientApiKeyRequiredMetadata>() is not null;
+        if (keyRequired && !isConfiguredClient)
         {
-            await next(context);
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            context.Response.ContentType = "application/json; charset=utf-8";
+            await context.Response.WriteAsJsonAsync(new
+            {
+                code = "API-KEY-REQUIRED",
+                message = "Wymagany jest skonfigurowany klucz klienta w ścieżce /k/{apiKey} albo parametrze apiKey."
+            }, context.RequestAborted);
             return;
         }
 
-        string configuredKey = partitionKey[4..];
-        int dailyLimit = clientQuotas[configuredKey];
+        int dailyLimit = isConfiguredClient ? clientQuotas[partitionKey[4..]] : 20;
         DateOnly serviceDay = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(timeProvider.GetUtcNow(), PolandTimeZone).DateTime);
 
         try
@@ -44,7 +51,9 @@ public sealed class ClientQuotaMiddleware(
                 await context.Response.WriteAsJsonAsync(new
                 {
                     code = "RATE-LIMIT",
-                    message = "Przekroczono dzienny limit zapytań dla tego klucza klienta."
+                    message = isConfiguredClient
+                        ? "Przekroczono dzienny limit zapytań dla tego klucza klienta."
+                        : "Przekroczono dzienny limit zapytań dla adresu IP."
                 }, context.RequestAborted);
                 return;
             }

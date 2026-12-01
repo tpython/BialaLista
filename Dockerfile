@@ -10,7 +10,7 @@ WORKDIR /app
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080
 ENV TZ=Europe/Warsaw
-ENV DOTNET_GCHeapHardLimit=0x30000000
+ENV DOTNET_GCHeapHardLimit=0x20000000
 
 # Instalacja tzdata dla strefy Europe/Warsaw
 RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*

@@ -1,6 +1,7 @@
 namespace WhiteListApi.Tests;
 
 using System.Runtime.InteropServices;
+using System.Buffers.Binary;
 using WhiteListApi.Core;
 using WhiteListApi.Storage;
 using Xunit;
@@ -91,15 +92,23 @@ public class VirtualAccountMaskMatcherTests
         Assert.Equal("9410201026000014XXXXXXXXXX", new string(maskedAccount));
 
         // Obliczamy oczekiwany hash dla konta z maską (tak jak jest zapisany w pliku płaskim MF)
-        UInt128 expectedHash = WhiteListHasher.ComputeTruncatedHash(date, nip, maskedAccount, iterations: 10);
+        Span<byte> expectedFullHash = stackalloc byte[64];
+        WhiteListHasher.ComputeFullHash(date, nip, maskedAccount, expectedFullHash, iterations: 10);
+        UInt128 expectedHash = BinaryPrimitives.ReadUInt128BigEndian(expectedFullHash[..16]);
 
         // Tworzymy tymczasowy plik binarny ze skrótem
         string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
         try
         {
             byte[] bytes = new byte[16];
             MemoryMarshal.Write(bytes, in expectedHash);
             File.WriteAllBytes(tempBin, bytes);
+            File.WriteAllBytes(suffixPath, expectedFullHash[16..].ToArray());
+            byte[] orderBytes = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(orderBytes, int.MinValue);
+            File.WriteAllBytes(orderPath, orderBytes);
 
             using var store = new WhiteListBinaryStore(tempBin, iterations: 10);
             var matcher = new VirtualAccountMaskMatcher([mask]);
@@ -120,6 +129,8 @@ public class VirtualAccountMaskMatcherTests
         finally
         {
             if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
         }
     }
 }

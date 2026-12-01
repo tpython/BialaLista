@@ -72,18 +72,19 @@ public sealed class MfApiProxyServiceTests
     }
 
     [Fact]
-    public async Task InvalidIdentifierReturns400WithoutBudgetOrUpstreamCall()
+    public async Task InvalidIdentifierAndDateAreForwardedToMf()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(JsonResponse("{}")));
         var budget = new StubBudget(true);
         var context = CreateContext();
 
         await CreateService(handler, budget, new RecordingAuditSink())
-            .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250994"], SearchDate, CancellationToken.None);
+            .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250994"], "30-11-2026", CancellationToken.None);
 
-        Assert.Equal(StatusCodes.Status400BadRequest, context.Response.StatusCode);
-        Assert.Equal(0, handler.CallCount);
-        Assert.Equal(0, budget.CallCount);
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
+        Assert.Equal(1, handler.CallCount);
+        Assert.Equal(1, budget.CallCount);
+        Assert.Equal("/api/search/nip/5260250994?date=30-11-2026", handler.RequestUri?.PathAndQuery);
     }
 
     [Fact]
@@ -156,7 +157,7 @@ public sealed class MfApiProxyServiceTests
     }
 
     [Fact]
-    public async Task JsonContentTypeWithHtmlBodyReturnsSafe502()
+    public async Task JsonContentTypeWithMalformedBodyIsPassedThrough()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -168,14 +169,14 @@ public sealed class MfApiProxyServiceTests
         await CreateService(handler, new StubBudget(true), audit)
             .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250995"], SearchDate, CancellationToken.None);
 
-        Assert.Equal(StatusCodes.Status502BadGateway, context.Response.StatusCode);
-        string body = await ReadBodyAsync(context);
-        Assert.DoesNotContain("private gateway page", body);
-        Assert.Equal(StatusCodes.Status502BadGateway, audit.Entries.Single().StatusCode);
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
+        Assert.Equal("application/json; charset=utf-8", context.Response.ContentType);
+        Assert.Equal("  <!doctype html><html>private gateway page</html>", await ReadBodyAsync(context));
+        Assert.Equal(StatusCodes.Status200OK, audit.Entries.Single().StatusCode);
     }
 
     [Fact]
-    public async Task TimeoutWhileReadingUpstreamBodyReturnsGatewayTimeoutBeforeStartingResponse()
+    public async Task TimeoutAfterStreamingStartsAbortsDownstreamConnection()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -193,14 +194,14 @@ public sealed class MfApiProxyServiceTests
         await CreateService(handler, new StubBudget(true), audit, options)
             .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250995"], SearchDate, CancellationToken.None);
 
-        Assert.False(lifetime.Aborted);
-        Assert.Equal(StatusCodes.Status504GatewayTimeout, context.Response.StatusCode);
+        Assert.True(lifetime.Aborted);
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
         Assert.Equal(StatusCodes.Status504GatewayTimeout, audit.Entries.Single().StatusCode);
-        Assert.Contains("MF-TIMEOUT", await ReadBodyAsync(context));
+        Assert.Equal("{", await ReadBodyAsync(context));
     }
 
     [Fact]
-    public async Task UpstreamBodyFailureReturnsBadGatewayBeforeStartingResponse()
+    public async Task UpstreamBodyFailureAfterStreamingStartsAbortsDownstreamConnection()
     {
         var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -217,10 +218,10 @@ public sealed class MfApiProxyServiceTests
         await CreateService(handler, new StubBudget(true), audit)
             .ForwardAsync(context, MfApiOperation.SearchNip, ["5260250995"], SearchDate, CancellationToken.None);
 
-        Assert.False(lifetime.Aborted);
-        Assert.Equal(StatusCodes.Status502BadGateway, context.Response.StatusCode);
+        Assert.True(lifetime.Aborted);
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
         Assert.Equal(StatusCodes.Status502BadGateway, audit.Entries.Single().StatusCode);
-        Assert.Contains("MF-UPSTREAM-ERROR", await ReadBodyAsync(context));
+        Assert.Equal("{\"partial\":", await ReadBodyAsync(context));
     }
 
     [Fact]
@@ -292,7 +293,11 @@ public sealed class MfApiProxyServiceTests
     private sealed class RecordingAuditSink : IAuditLogSink
     {
         public List<AuditLogEntry> Entries { get; } = [];
-        public void Enqueue(AuditLogEntry entry) => Entries.Add(entry);
+        public bool TryEnqueue(AuditLogEntry entry)
+        {
+            Entries.Add(entry);
+            return true;
+        }
     }
 
     private sealed class RecordingHttpClientFactory(RecordingHandler handler) : IHttpClientFactory

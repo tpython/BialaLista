@@ -10,8 +10,12 @@ using WhiteListApi.Storage;
 
 public sealed class WhiteListSyncBackgroundService : BackgroundService
 {
-    private static readonly TimeSpan LocalArtifactMaxAge = TimeSpan.FromDays(5);
-    private static readonly string[] LocalArtifactSuffixes = [".meta.json", ".blob-pending", ".7z.tmp", ".bin.tmp", ".bin"];
+    private static readonly TimeSpan TemporaryArtifactMaxAge = TimeSpan.FromDays(5);
+    private static readonly string[] LocalArtifactSuffixes =
+    [
+        ".meta.json", ".blob-pending", ".7z.tmp", ".suffix.bin.tmp", ".order.bin.tmp",
+        ".bin.tmp", ".suffix.bin", ".order.bin", ".bin"
+    ];
 
     private readonly MultiDayWhiteListManager _manager;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -66,6 +70,10 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         DateTime nowPl = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _polandTz);
         bool allOk = true;
 
+        // Zwolnij snapshot, który wypadł z trzydniowego okna, przed mapowaniem nowego dnia.
+        // Przy zmianie daty nie utrzymujemy przejściowo czterech pełnych indeksów.
+        _manager.EnforceRetentionPolicy(nowPl);
+
         for (int i = 0; i < 3; i++)
         {
             string dateIso = nowPl.AddDays(-i).ToString("yyyy-MM-dd");
@@ -82,14 +90,15 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         }
 
         _manager.EnforceRetentionPolicy(nowPl);
-        CleanupStaleLocalArtifacts();
+        CleanupStaleLocalArtifacts(nowPl);
         GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         return allOk;
     }
 
-    private void CleanupStaleLocalArtifacts()
+    private void CleanupStaleLocalArtifacts(DateTime currentPolishDate)
     {
-        DateTime cutoffUtc = DateTime.UtcNow - LocalArtifactMaxAge;
+        DateTime cutoffUtc = DateTime.UtcNow - TemporaryArtifactMaxAge;
+        HashSet<string> retainedDates = GetRetainedSnapshotDates(currentPolishDate);
         var loadedDates = new HashSet<string>(_manager.GetLoadedDates(), StringComparer.Ordinal);
         int deletedCount = 0;
 
@@ -112,13 +121,17 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
                         out _))
                     continue;
 
-                bool isLoadedSnapshotData = suffix is ".bin" or ".meta.json";
-                if (isLoadedSnapshotData && loadedDates.Contains(rawDate))
+                bool isSnapshotArtifact = IsSnapshotArtifactSuffix(suffix);
+                if (isSnapshotArtifact && loadedDates.Contains(rawDate))
+                    continue;
+
+                bool expiredSnapshotArtifact = IsExpiredSnapshotArtifact(suffix, rawDate, retainedDates);
+                if (isSnapshotArtifact && !expiredSnapshotArtifact)
                     continue;
 
                 try
                 {
-                    if (File.GetLastWriteTimeUtc(filePath) >= cutoffUtc)
+                    if (!expiredSnapshotArtifact && File.GetLastWriteTimeUtc(filePath) >= cutoffUtc)
                         continue;
 
                     File.Delete(filePath);
@@ -139,17 +152,41 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
             _logger.LogInformation("Usunięto {Count} starych lokalnych plików danych listy VAT.", deletedCount);
     }
 
+    internal static HashSet<string> GetRetainedSnapshotDates(DateTime currentPolishDate)
+    {
+        var dates = new HashSet<string>(StringComparer.Ordinal);
+        for (int offset = 0; offset < 3; offset++)
+        {
+            dates.Add(currentPolishDate.Date.AddDays(-offset).ToString("yyyyMMdd", CultureInfo.InvariantCulture));
+        }
+        return dates;
+    }
+
+    internal static bool IsExpiredSnapshotArtifact(
+        string suffix,
+        string rawDate,
+        IReadOnlySet<string> retainedDates)
+        => IsSnapshotArtifactSuffix(suffix)
+            && DateOnly.TryParseExact(rawDate, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            && !retainedDates.Contains(rawDate);
+
+    private static bool IsSnapshotArtifactSuffix(string suffix)
+        => suffix is ".bin" or ".suffix.bin" or ".order.bin" or ".meta.json" or ".blob-pending";
+
     public async Task<bool> TryLoadDayAsync(string dateIso, string rawDate, CancellationToken ct)
     {
         string finalBinPath = Path.Combine(_dataDir, $"{rawDate}.bin");
+        FlatFileArtifactPaths finalArtifacts = FlatFileArtifactPaths.FromBinaryPath(finalBinPath);
         string localMetaPath = Path.Combine(_dataDir, $"{rawDate}.meta.json");
         string pendingBlobPath = Path.Combine(_dataDir, $"{rawDate}.blob-pending");
         string temp7z = Path.Combine(_dataDir, $"{rawDate}.7z.tmp");
         string tempBin = Path.Combine(_dataDir, $"{rawDate}.bin.tmp");
+        FlatFileArtifactPaths tempArtifacts = FlatFileArtifactPaths.FromBinaryPath(tempBin);
 
         try
         {
-            if (File.Exists(finalBinPath) && File.Exists(localMetaPath))
+            if (File.Exists(finalBinPath) && File.Exists(finalArtifacts.SuffixPath)
+                && File.Exists(finalArtifacts.OrderPath) && File.Exists(localMetaPath))
             {
                 ParsedFlatFileMetadata? localMeta = null;
                 try
@@ -157,8 +194,10 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
                     string metaJson = await File.ReadAllTextAsync(localMetaPath, ct);
                     localMeta = System.Text.Json.JsonSerializer.Deserialize<ParsedFlatFileMetadata>(metaJson)
                         ?? throw new InvalidDataException("Lokalne metadane snapshotu są puste.");
-                    FlatFileMetadataValidator.Validate(localMeta);
+                    FlatFileMetadataValidator.Validate(localMeta, rawDate);
                     await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalBinPath, localMeta.BinarySha512, ct);
+                    await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalArtifacts.SuffixPath, localMeta.SuffixSha512, ct);
+                    await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalArtifacts.OrderPath, localMeta.OrderSha512, ct);
                     using var validationStore = new WhiteListBinaryStore(finalBinPath, localMeta.Iterations, localMeta.TotalHashesCount);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -190,19 +229,26 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
                 try
                 {
                     var binBlob = _blobContainer.GetBlobClient($"{rawDate}.bin");
+                    var suffixBlob = _blobContainer.GetBlobClient($"{rawDate}.suffix.bin");
+                    var orderBlob = _blobContainer.GetBlobClient($"{rawDate}.order.bin");
                     var metaBlob = _blobContainer.GetBlobClient($"{rawDate}.meta.json");
-                    if (await binBlob.ExistsAsync(ct) && await metaBlob.ExistsAsync(ct))
+                    if (await binBlob.ExistsAsync(ct) && await suffixBlob.ExistsAsync(ct)
+                        && await orderBlob.ExistsAsync(ct) && await metaBlob.ExistsAsync(ct))
                     {
                         try
                         {
                             await binBlob.DownloadToAsync(finalBinPath, ct);
+                            await suffixBlob.DownloadToAsync(finalArtifacts.SuffixPath, ct);
+                            await orderBlob.DownloadToAsync(finalArtifacts.OrderPath, ct);
                             var metaDownload = await metaBlob.DownloadContentAsync(ct);
                             var meta = metaDownload.Value.Content.ToObjectFromJson<ParsedFlatFileMetadata>();
                             if (meta is null)
                                 throw new InvalidDataException("Metadane snapshotu w Blob Storage są puste.");
 
-                            FlatFileMetadataValidator.Validate(meta);
+                            FlatFileMetadataValidator.Validate(meta, rawDate);
                             await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalBinPath, meta.BinarySha512, ct);
+                            await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalArtifacts.SuffixPath, meta.SuffixSha512, ct);
+                            await FlatFileChecksumValidator.VerifyBinaryFileAsync(finalArtifacts.OrderPath, meta.OrderSha512, ct);
                             using (var validationStore = new WhiteListBinaryStore(finalBinPath, meta.Iterations, meta.TotalHashesCount)) { }
                             await File.WriteAllTextAsync(localMetaPath, metaDownload.Value.Content.ToString(), ct);
                             _manager.RegisterOrUpdateDay(dateIso, finalBinPath, meta.Iterations, meta.Masks, meta.TotalHashesCount);
@@ -254,14 +300,18 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
                     ct);
             }
 
-            FlatFileMetadataValidator.Validate(newMeta);
+            FlatFileMetadataValidator.Validate(newMeta, rawDate);
             await FlatFileChecksumValidator.VerifyBinaryFileAsync(tempBin, newMeta.BinarySha512, ct);
+            await FlatFileChecksumValidator.VerifyBinaryFileAsync(tempArtifacts.SuffixPath, newMeta.SuffixSha512, ct);
+            await FlatFileChecksumValidator.VerifyBinaryFileAsync(tempArtifacts.OrderPath, newMeta.OrderSha512, ct);
             using (var validationStore = new WhiteListBinaryStore(tempBin, newMeta.Iterations, newMeta.TotalHashesCount)) { }
             if (_blobContainer is not null)
                 await File.WriteAllTextAsync(pendingBlobPath, "prepared", ct);
 
             File.Delete(temp7z);
             File.Move(tempBin, finalBinPath, overwrite: true);
+            File.Move(tempArtifacts.SuffixPath, finalArtifacts.SuffixPath, overwrite: true);
+            File.Move(tempArtifacts.OrderPath, finalArtifacts.OrderPath, overwrite: true);
             await File.WriteAllTextAsync(localMetaPath, System.Text.Json.JsonSerializer.Serialize(newMeta), ct);
 
             if (_blobContainer is not null)
@@ -281,6 +331,8 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         {
             if (File.Exists(temp7z)) try { File.Delete(temp7z); } catch { }
             if (File.Exists(tempBin)) try { File.Delete(tempBin); } catch { }
+            if (File.Exists(tempArtifacts.SuffixPath)) try { File.Delete(tempArtifacts.SuffixPath); } catch { }
+            if (File.Exists(tempArtifacts.OrderPath)) try { File.Delete(tempArtifacts.OrderPath); } catch { }
         }
     }
 
@@ -335,8 +387,9 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
             }
 
             string finalBinPath = Path.Combine(_dataDir, rawDate + ".bin");
+            FlatFileArtifactPaths artifacts = FlatFileArtifactPaths.FromBinaryPath(finalBinPath);
             string localMetaPath = Path.Combine(_dataDir, rawDate + ".meta.json");
-            await UploadArtifactsToBlobAsync(rawDate, finalBinPath, localMetaPath, ct);
+            await UploadArtifactsToBlobAsync(rawDate, finalBinPath, artifacts, localMetaPath, ct);
             File.Delete(pendingBlobPath);
             return true;
         }
@@ -352,9 +405,16 @@ public sealed class WhiteListSyncBackgroundService : BackgroundService
         }
     }
 
-    private async Task UploadArtifactsToBlobAsync(string rawDate, string binPath, string metaPath, CancellationToken ct)
+    private async Task UploadArtifactsToBlobAsync(
+        string rawDate,
+        string binPath,
+        FlatFileArtifactPaths artifacts,
+        string metaPath,
+        CancellationToken ct)
     {
         await _blobContainer!.GetBlobClient($"{rawDate}.bin").UploadAsync(binPath, overwrite: true, ct);
+        await _blobContainer.GetBlobClient($"{rawDate}.suffix.bin").UploadAsync(artifacts.SuffixPath, overwrite: true, ct);
+        await _blobContainer.GetBlobClient($"{rawDate}.order.bin").UploadAsync(artifacts.OrderPath, overwrite: true, ct);
         await _blobContainer.GetBlobClient($"{rawDate}.meta.json").UploadAsync(metaPath, overwrite: true, ct);
     }
 }

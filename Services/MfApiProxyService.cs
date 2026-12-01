@@ -1,7 +1,6 @@
 namespace WhiteListApi.Services;
 
 using System.Globalization;
-using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using WhiteListApi.Configuration;
@@ -79,26 +78,14 @@ public sealed class MfApiProxyService(
                 return;
             }
 
-            if (response.Content.Headers.ContentLength is long declaredLength
-                && declaredLength > BoundedJsonResponseBody.DefaultMaxBytes)
-            {
-                throw new MfApiResponseTooLargeException(BoundedJsonResponseBody.DefaultMaxBytes);
-            }
-
             await using Stream contentStream = await response.Content.ReadAsStreamAsync(operationCt);
-            using BoundedJsonResponseBody body = await BoundedJsonResponseBody.ReadAsync(
-                contentStream,
-                response.Content.Headers.ContentEncoding,
-                BoundedJsonResponseBody.DefaultMaxBytes,
-                operationCt);
-            using (body.ParseJsonObjectOrArray()) { }
-
             context.Response.StatusCode = (int)response.StatusCode;
             context.Response.ContentType = response.Content.Headers.ContentType!.ToString();
-            context.Response.ContentLength = body.RawBytes.Length;
+            if (response.Content.Headers.ContentLength is long contentLength)
+                context.Response.ContentLength = contentLength;
             if (response.Content.Headers.ContentEncoding.Count > 0)
                 context.Response.Headers.Append("Content-Encoding", string.Join(", ", response.Content.Headers.ContentEncoding));
-            await downstreamBody.WriteAsync(body.RawBytes, operationCt);
+            await contentStream.CopyToAsync(downstreamBody, 64 * 1024, operationCt);
 
             EnqueueAudit(operation, identifiers, date, context.Response.StatusCode);
         }
@@ -107,13 +94,6 @@ public sealed class MfApiProxyService(
             logger.LogError(ex, "Współdzielony licznik limitu API MF jest niedostępny dla operacji {Operation}.", operation);
             await WriteErrorAsync(context, StatusCodes.Status503ServiceUnavailable, "MF-QUOTA-UNAVAILABLE",
                 "Nie można bezpiecznie wykonać zapytania do oficjalnego API MF.", ct);
-            EnqueueAudit(operation, identifiers, date, context.Response.StatusCode);
-        }
-        catch (Exception ex) when (ex is MfApiResponseTooLargeException or JsonException or InvalidDataException)
-        {
-            logger.LogWarning(ex, "Odpowiedź API MF jest niepoprawna lub przekracza dozwolony rozmiar dla operacji {Operation}.", operation);
-            await WriteErrorAsync(context, StatusCodes.Status502BadGateway, "MF-UPSTREAM-ERROR",
-                "Oficjalne API MF zwróciło niepoprawną lub zbyt dużą odpowiedź.", ct);
             EnqueueAudit(operation, identifiers, date, context.Response.StatusCode);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -185,7 +165,7 @@ public sealed class MfApiProxyService(
         DateTimeOffset now = timeProvider.GetUtcNow();
         string auditDate = date ?? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, PolandTimeZone).DateTime)
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        auditLog.Enqueue(new AuditLogEntry(
+        auditLog.TryEnqueue(new AuditLogEntry(
             Guid.NewGuid().ToString("N"),
             now.ToString("o", CultureInfo.InvariantCulture),
             auditDate,

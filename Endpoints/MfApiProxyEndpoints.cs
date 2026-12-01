@@ -18,33 +18,39 @@ public static class MfApiProxyEndpoints
 
     private static void MapRouteSet(IEndpointRouteBuilder endpoints, string prefix)
     {
-        endpoints.MapGet($"{prefix}/api/search/bank-account/{{bankAccount}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/bank-account/{{bankAccount}}",
             (HttpContext context, string bankAccount, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchBankAccount, [bankAccount], date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchBankAccount, [bankAccount], date, ct)));
 
-        endpoints.MapGet($"{prefix}/api/search/bank-accounts/{{bankAccounts}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/bank-accounts/{{bankAccounts}}",
             (HttpContext context, string bankAccounts, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchBankAccounts, SplitList(bankAccounts), date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchBankAccounts, SplitList(bankAccounts), date, ct)));
 
-        endpoints.MapGet($"{prefix}/api/search/nip/{{nip}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/nip/{{nip}}",
             (HttpContext context, string nip, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchNip, [nip], date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchNip, [nip], date, ct)));
 
-        endpoints.MapGet($"{prefix}/api/search/nips/{{nips}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/nips/{{nips}}",
             (HttpContext context, string nips, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchNips, SplitList(nips), date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchNips, SplitList(nips), date, ct)));
 
-        endpoints.MapGet($"{prefix}/api/search/regon/{{regon}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/regon/{{regon}}",
             (HttpContext context, string regon, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchRegon, [regon], date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchRegon, [regon], date, ct)));
 
-        endpoints.MapGet($"{prefix}/api/search/regons/{{regons}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api/search/regons/{{regons}}",
             (HttpContext context, string regons, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.SearchRegons, SplitList(regons), date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.SearchRegons, SplitList(regons), date, ct)));
 
-        endpoints.MapGet($"{prefix}/api2/status/nip/{{nip}}",
+        RequireClientKey(endpoints.MapGet($"{prefix}/api2/status/nip/{{nip}}",
             (HttpContext context, string nip, [FromQuery] string? date, MfApiProxyService proxy, CancellationToken ct)
-                => ForwardAsync(context, proxy, MfApiOperation.StatusByNip, [nip], date, ct));
+                => ForwardAsync(context, proxy, MfApiOperation.StatusByNip, [nip], date, ct)));
+    }
+
+    private static RouteHandlerBuilder RequireClientKey(RouteHandlerBuilder endpoint)
+    {
+        endpoint.WithMetadata(new ClientApiKeyRequiredMetadata());
+        return endpoint;
     }
 
     private static async Task ForwardAsync(
@@ -55,14 +61,6 @@ public static class MfApiProxyEndpoints
         string? date,
         CancellationToken ct)
     {
-        MfApiValidationError? validationError = MfApiInputValidator.Validate(operation, identifiers, date);
-        if (validationError is not null)
-        {
-            context.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await context.Response.WriteAsJsonAsync(new { validationError.Code, validationError.Message }, cancellationToken: ct);
-            return;
-        }
-
         await proxy.ForwardAsync(context, operation, identifiers, date, ct);
     }
 

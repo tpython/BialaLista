@@ -12,10 +12,12 @@ public static class ClientQuotasConfig
         var section = configuration.GetSection("ClientQuotas");
         foreach (var child in section.GetChildren())
         {
-            if (!string.IsNullOrEmpty(child.Key) && int.TryParse(child.Value, out int quota))
-            {
-                quotas[child.Key] = quota;
-            }
+            if (string.IsNullOrWhiteSpace(child.Key)
+                || !int.TryParse(child.Value, out int quota)
+                || quota <= 0)
+                throw new InvalidOperationException($"Niepoprawna konfiguracja ClientQuotas dla klucza '{child.Key}'. Limit musi być dodatnią liczbą całkowitą.");
+
+            quotas[child.Key] = quota;
         }
 
         // 2. Obsługa zmiennej środowiskowej CLIENT_QUOTAS w formacie: "key1:1000,key2:50000" lub "key1=1000;key2=50000"
@@ -26,18 +28,14 @@ public static class ClientQuotasConfig
             foreach (var pair in pairs)
             {
                 var parts = pair.Split(['=', ':'], 2, StringSplitOptions.TrimEntries);
-                if (parts.Length == 2 && int.TryParse(parts[1], out int quota))
-                {
-                    quotas[parts[0]] = quota;
-                }
-            }
-        }
+                if (parts.Length != 2
+                    || string.IsNullOrWhiteSpace(parts[0])
+                    || !int.TryParse(parts[1], out int quota)
+                    || quota <= 0)
+                    throw new InvalidOperationException($"Niepoprawny wpis CLIENT_QUOTAS: '{pair}'. Oczekiwany format to klucz: dodatni_limit.");
 
-        // 3. Fallback do wartości domyślnych jeśli nic nie skonfigurowano
-        if (quotas.Count == 0)
-        {
-            quotas["klucz-klienta-standard"] = 1_000;
-            quotas["klucz-klienta-premium"] = 50_000;
+                quotas[parts[0]] = quota;
+            }
         }
 
         return quotas;

@@ -121,20 +121,63 @@ write_default_environment() {
 ASPNETCORE_ENVIRONMENT=Production
 ASPNETCORE_URLS=http://127.0.0.1:8080
 TZ=Europe/Warsaw
-DOTNET_GCHeapHardLimit=0x30000000
+DOTNET_GCHeapHardLimit=0x20000000
 TMPDIR=/var/lib/bialalista/tmp
 
-# Opcjonalnie: limity z appsettings.json można nadpisać, np.:
-# CLIENT_QUOTAS=erp-standard:5000,erp-premium:50000
-# Opcjonalnie: Azure Storage; bez tych ustawień pliki listy są pobierane z MF.
+# Wymagane do dostępu do nowych tras search i WL2 status; ustaw własne klucze:
+# CLIENT_QUOTAS=<wygenerowany_losowy_klucz>:5000
+# Wymagane w Production: wspólny budżet MF, limity klientów i trwały audyt.
+# Ustaw URI usługi Azure Table Storage przed instalacją.
+# Opcjonalnie: trwałe kopie snapshotów w Blob Storage.
 # BLOB_STORAGE_URI=
 # TABLE_STORAGE_URI=
-# AUDIT_TABLE_NAME=whitelist_audit
+# AUDIT_TABLE_NAME=whitelistAudit
 EOF
   fi
 
   chown root:root "${ENV_FILE}"
   chmod 0640 "${ENV_FILE}"
+}
+
+validate_environment() {
+  if ! awk -F= '
+    $1 ~ /^[[:space:]]*TABLE_STORAGE_URI[[:space:]]*$/ {
+      value = substr($0, index($0, "=") + 1)
+      gsub(/^[[:space:]\"]+|[[:space:]\"]+$/, "", value)
+      if (length(value) > 0) configured = 1
+    }
+    END { exit configured ? 0 : 1 }
+  ' "${ENV_FILE}"; then
+    fail "Ustaw TABLE_STORAGE_URI w ${ENV_FILE}; produkcyjne limity MF i fallback wymagają współdzielonego Azure Table Storage."
+  fi
+
+  if ! awk -F= '
+    function trim(value) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      return value
+    }
+    $1 ~ /^[[:space:]]*CLIENT_QUOTAS[[:space:]]*$/ {
+      value = substr($0, index($0, "=") + 1)
+      value = trim(value)
+      if (substr(value, 1, 1) == "\"" && substr(value, length(value), 1) == "\"")
+        value = substr(value, 2, length(value) - 2)
+
+      entryCount = split(value, entries, /[,;]/)
+      for (i = 1; i <= entryCount; i++) {
+        entry = trim(entries[i])
+        partCount = split(entry, parts, /[=:]/)
+        key = trim(parts[1])
+        quota = trim(parts[2])
+        if (partCount != 2 || key == "" || quota !~ /^[+]?[0-9]+$/ || quota + 0 <= 0)
+          invalid = 1
+        else
+          configured = 1
+      }
+    }
+    END { exit configured && !invalid ? 0 : 1 }
+  ' "${ENV_FILE}"; then
+    fail "Ustaw CLIENT_QUOTAS w ${ENV_FILE} z co najmniej jednym kluczem i dodatnim limitem, np. losowy_klucz:5000."
+  fi
 }
 
 write_systemd_unit() {
@@ -274,6 +317,7 @@ deploy() {
   install_dotnet_sdk
   create_service_account_and_directories
   write_default_environment
+  validate_environment
 
   local previous_target=""
   if [[ -L "${CURRENT_LINK}" ]]; then

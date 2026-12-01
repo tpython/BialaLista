@@ -24,28 +24,34 @@ public sealed class MfApiInputValidatorTests
     [InlineData(MfApiOperation.SearchNips)]
     [InlineData(MfApiOperation.SearchRegon)]
     [InlineData(MfApiOperation.SearchRegons)]
-    public void Validate_RequiresExactSearchDate(MfApiOperation operation)
+    public void Validate_LeavesDateValidationToMf(MfApiOperation operation)
     {
-        Assert.NotNull(MfApiInputValidator.Validate(operation, ["5260250995"], null));
-        Assert.NotNull(MfApiInputValidator.Validate(operation, ["5260250995"], "2026-02-30"));
-        Assert.NotNull(MfApiInputValidator.Validate(operation, ["5260250995"], "30-11-2026"));
+        Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], null));
+        Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], "2026-02-30"));
+        Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], "30-11-2026"));
     }
 
     [Theory]
     [InlineData("2026-11-30")]
     [InlineData(null)]
-    public void Validate_StatusAllowsAbsentDateAndValidatesProvidedDate(string? date)
+    public void Validate_StatusLeavesProvidedDateValidationToMf(string? date)
     {
         Assert.Null(MfApiInputValidator.Validate(MfApiOperation.StatusByNip, ["5260250995"], date));
+    }
+
+    [Fact]
+    public void Validate_StatusForwardsInvalidNipToMf()
+    {
+        Assert.Null(MfApiInputValidator.Validate(MfApiOperation.StatusByNip, ["bad-nip"], "not-a-date"));
     }
 
     [Theory]
     [InlineData(MfApiOperation.SearchBankAccounts, "94102010260000140201648043", "bad-account")]
     [InlineData(MfApiOperation.SearchNips, "5260250995", "5260250994")]
     [InlineData(MfApiOperation.SearchRegons, "012584144", "012584145")]
-    public void Validate_RejectsMalformedListItem(MfApiOperation operation, string valid, string invalid)
+    public void Validate_LeavesMalformedListItemsToMf(MfApiOperation operation, string valid, string invalid)
     {
-        Assert.NotNull(MfApiInputValidator.Validate(operation, [valid, invalid], "2026-11-30"));
+        Assert.Null(MfApiInputValidator.Validate(operation, [valid, invalid], "2026-11-30"));
     }
 
     [Theory]
@@ -56,17 +62,18 @@ public sealed class MfApiInputValidatorTests
     {
         Assert.Null(MfApiInputValidator.Validate(operation, [identifier], "2026-11-30"));
         Assert.Null(MfApiInputValidator.Validate(operation, Enumerable.Repeat(identifier, 30).ToArray(), "2026-11-30"));
-        Assert.NotNull(MfApiInputValidator.Validate(operation, Enumerable.Repeat(identifier, 31).ToArray(), "2026-11-30"));
+        MfApiValidationError? error = MfApiInputValidator.Validate(operation, Enumerable.Repeat(identifier, 31).ToArray(), "2026-11-30");
+        Assert.Equal("WL-130", error?.Code);
     }
 
     [Theory]
     [InlineData(MfApiOperation.SearchBankAccounts)]
     [InlineData(MfApiOperation.SearchNips)]
     [InlineData(MfApiOperation.SearchRegons)]
-    public void Validate_RejectsEmptyElementsAndEmptyLists(MfApiOperation operation)
+    public void Validate_RejectsEmptyListsButForwardsEmptyElementsToMf(MfApiOperation operation)
     {
         Assert.NotNull(MfApiInputValidator.Validate(operation, [], "2026-11-30"));
-        Assert.NotNull(MfApiInputValidator.Validate(operation, [""], "2026-11-30"));
-        Assert.NotNull(MfApiInputValidator.Validate(operation, ["5260250995", ""], "2026-11-30"));
+        Assert.Null(MfApiInputValidator.Validate(operation, [""], "2026-11-30"));
+        Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995", ""], "2026-11-30"));
     }
 }

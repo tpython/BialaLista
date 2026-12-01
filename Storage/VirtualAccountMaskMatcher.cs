@@ -38,12 +38,13 @@ public sealed class VirtualAccountMaskMatcher
         if (!_masksByBankPrefix.TryGetValue(bankKey, out string[]? candidateMasks)) return false;
 
         Span<char> maskedAccount = stackalloc char[26];
+        Span<byte> fullHash = stackalloc byte[64];
         foreach (string mask in candidateMasks)
         {
             if (TryApplyMask(bankAccount, mask.AsSpan(), maskedAccount))
             {
-                UInt128 hash = WhiteListHasher.ComputeTruncatedHash(dateYyyyMmDd, identifier, maskedAccount, store.Iterations);
-                if (store.ContainsHash(hash)) return true;
+                WhiteListHasher.ComputeFullHash(dateYyyyMmDd, identifier, maskedAccount, fullHash, store.Iterations);
+                if (store.ContainsActiveFullHash(fullHash)) return true;
             }
         }
         return false;

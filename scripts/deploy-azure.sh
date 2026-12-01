@@ -11,7 +11,9 @@ CONTAINER_APP_NAME="${CONTAINER_APP_NAME:-ca-whitelist-api}"
 ENVIRONMENT_NAME="${ENVIRONMENT_NAME:-cae-whitelist-env}"
 BLOB_CONTAINER_NAME="${BLOB_CONTAINER_NAME:-whitelist}"
 AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME:-whitelistAudit}"
-CLIENT_QUOTAS="${CLIENT_QUOTAS:-erp-standard:5000,erp-premium:50000}"
+CLIENT_QUOTAS="${CLIENT_QUOTAS:-}"
+TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS:-}"
+TRUSTED_PROXY_NETWORKS="${TRUSTED_PROXY_NETWORKS:-}"
 DEPLOY_MODE="${DEPLOY_MODE:-source}"
 ACR_NAME="${ACR_NAME:-}"
 ACR_RESOURCE_GROUP="${ACR_RESOURCE_GROUP:-$RESOURCE_GROUP}"
@@ -23,6 +25,10 @@ IMAGE_REGISTRY=""
 
 if [[ "$DEPLOY_MODE" != "source" && "$DEPLOY_MODE" != "image" && "$DEPLOY_MODE" != "build-image" ]]; then
   echo "BŁĄD: DEPLOY_MODE musi mieć wartość source, image lub build-image." >&2
+  exit 1
+fi
+if [[ -z "$CLIENT_QUOTAS" ]]; then
+  echo "BŁĄD: Ustaw CLIENT_QUOTAS z co najmniej jednym kluczem klienta i dziennym limitem." >&2
   exit 1
 fi
 if [[ "$DEPLOY_MODE" == "image" ]]; then
@@ -50,6 +56,10 @@ if [[ "$DEPLOY_MODE" == "image" && -z "$IMAGE" ]]; then
 fi
 if [[ "$IMAGE_REGISTRY" == "dockerhub" && ( -n "$DOCKERHUB_USERNAME" || -n "$DOCKERHUB_TOKEN" ) && ( -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ) ]]; then
   echo "BŁĄD: Dla prywatnego Docker Hub podaj oba: DOCKERHUB_USERNAME i DOCKERHUB_TOKEN." >&2
+  exit 1
+fi
+if [[ -z "$TRUSTED_PROXY_IPS" && -z "$TRUSTED_PROXY_NETWORKS" ]]; then
+  echo "BŁĄD: Podaj TRUSTED_PROXY_IPS lub TRUSTED_PROXY_NETWORKS dla zewnętrznego ingressu ACA, aby limiter IP widział prawdziwy adres klienta." >&2
   exit 1
 fi
 
@@ -173,17 +183,23 @@ if [[ -z "$STORAGE_ID" ]]; then
 fi
 
 echo "[3/6] Blob Container i Table Storage..."
-az_checked 'Tworzenie kontenera Blob' storage container create \
+if ! az storage container create \
   --name "${BLOB_CONTAINER_NAME}" \
   --account-name "${STORAGE_ACCOUNT}" \
   --auth-mode login \
-  -o none
+  -o none; then
+  echo "BŁĄD: Operator wdrażający musi mieć rolę Storage Blob Data Contributor na koncie ${STORAGE_ACCOUNT}." >&2
+  exit 1
+fi
 
-az_checked 'Tworzenie tabeli audytu' storage table create \
+if ! az storage table create \
   --name "${AUDIT_TABLE_NAME}" \
   --account-name "${STORAGE_ACCOUNT}" \
   --auth-mode login \
-  -o none
+  -o none; then
+  echo "BŁĄD: Operator wdrażający musi mieć rolę Storage Table Data Contributor na koncie ${STORAGE_ACCOUNT}." >&2
+  exit 1
+fi
 
 echo "[4/6] Container Apps Environment..."
 ENVIRONMENT_NAMES=$(az_value 'Lista istniejących środowisk Container Apps' resource list \
@@ -204,6 +220,21 @@ echo "[5/6] Budowanie obrazu / wdrażanie aplikacji..."
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ "$DEPLOY_MODE" == "source" ]]; then
+  source_env_vars=(
+    "BLOB_STORAGE_URI=https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}"
+    "TABLE_STORAGE_URI=https://${STORAGE_ACCOUNT}.table.core.windows.net/"
+    "AUDIT_TABLE_NAME=${AUDIT_TABLE_NAME}"
+    "CLIENT_QUOTAS=${CLIENT_QUOTAS}"
+    "TZ=Europe/Warsaw"
+    "DOTNET_GCHeapHardLimit=0x20000000"
+  )
+  if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
+    source_env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
+  fi
+  if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
+    source_env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
+  fi
+
   az_checked 'Budowanie i wdrażanie aplikacji ze źródeł' containerapp up \
     --name "${CONTAINER_APP_NAME}" \
     --resource-group "${RESOURCE_GROUP}" \
@@ -212,13 +243,7 @@ if [[ "$DEPLOY_MODE" == "source" ]]; then
     --source "${ROOT_DIR}" \
     --target-port 8080 \
     --ingress external \
-    --env-vars \
-      BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
-      TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
-      AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" \
-      CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-      TZ=Europe/Warsaw \
-      DOTNET_GCHeapHardLimit=0x30000000
+    --env-vars "${source_env_vars[@]}"
 else
   if [[ "$DEPLOY_MODE" == "build-image" ]]; then
     if ! az acr show --name "$ACR_NAME" --resource-group "$ACR_RESOURCE_GROUP" -o none 2>/dev/null; then
@@ -268,7 +293,7 @@ else
         BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
         TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
         AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x30000000
+        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000
   else
     az_checked 'Utworzenie aplikacji z obrazem ACR' containerapp create \
       --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
@@ -280,7 +305,7 @@ else
         BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
         TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
         AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x30000000 -o none
+        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000 -o none
   fi
   else
     DOCKERHUB_SERVER="index.docker.io"
@@ -303,7 +328,7 @@ else
           BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
           TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
           AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x30000000
+          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000
     else
       az_checked 'Utworzenie aplikacji z obrazem Docker Hub' containerapp create \
         --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
@@ -314,7 +339,7 @@ else
           BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
           TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
           AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x30000000 -o none
+          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000 -o none
     fi
   fi
   echo "Używany obraz: ${IMAGE}"
@@ -353,13 +378,26 @@ for role in "${ROLE_NAMES[@]}"; do
     --scope "$STORAGE_ID" -o none
 done
 
-az_checked 'Konfiguracja CPU, pamięci i liczby replik' containerapp update \
-  --name "$CONTAINER_APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --cpu 0.5 \
-  --memory 1.0Gi \
-  --min-replicas 0 \
-  --max-replicas 2 -o none
+container_update_args=(
+  --name "$CONTAINER_APP_NAME"
+  --resource-group "$RESOURCE_GROUP"
+  --cpu 0.5
+  --memory 1.0Gi
+  --min-replicas 0
+  --max-replicas 2
+)
+trusted_proxy_env_vars=()
+if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
+  trusted_proxy_env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
+fi
+if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
+  trusted_proxy_env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
+fi
+if ((${#trusted_proxy_env_vars[@]} > 0)); then
+  container_update_args+=(--set-env-vars "${trusted_proxy_env_vars[@]}")
+fi
+az_checked 'Konfiguracja CPU, pamięci, replik i zaufanych proxy' containerapp update \
+  "${container_update_args[@]}" -o none
 
 FQDN=$(az_value 'Pobieranie adresu aplikacji' containerapp show \
   --name "$CONTAINER_APP_NAME" \

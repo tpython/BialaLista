@@ -1,6 +1,8 @@
 namespace WhiteListApi.Tests;
 
 using System.Runtime.InteropServices;
+using System.Buffers.Binary;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -24,14 +26,22 @@ public class MultiDayWhiteListManagerTests
         string nip = "5260250995";
         string account = "94102010260000140201648043";
 
-        UInt128 hash = WhiteListHasher.ComputeTruncatedHash(rawDate, nip, account, iterations: 10);
+        Span<byte> fullHash = stackalloc byte[64];
+        WhiteListHasher.ComputeFullHash(rawDate, nip, account, fullHash, iterations: 10);
+        UInt128 hash = BinaryPrimitives.ReadUInt128BigEndian(fullHash[..16]);
 
         string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
         try
         {
             byte[] bytes = new byte[16];
             MemoryMarshal.Write(bytes, in hash);
             File.WriteAllBytes(tempBin, bytes);
+            File.WriteAllBytes(suffixPath, fullHash[16..].ToArray());
+            byte[] orderBytes = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(orderBytes, int.MinValue);
+            File.WriteAllBytes(orderPath, orderBytes);
 
             var cache = new MemoryCache(new MemoryCacheOptions());
             var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
@@ -43,7 +53,7 @@ public class MultiDayWhiteListManagerTests
                 NullLogger<MultiDayWhiteListManager>.Instance,
                 budget);
 
-            manager.RegisterOrUpdateDay(dateIso, tempBin, 10, []);
+            manager.RegisterOrUpdateDay(dateIso, tempBin, 10, [], expectedHashCount: 1);
 
             Assert.True(manager.HasDayLoaded(rawDate));
             Assert.Contains(rawDate, manager.GetLoadedDates());
@@ -56,11 +66,16 @@ public class MultiDayWhiteListManagerTests
             dynamic val = okResult.Value;
             string assigned = val.result.accountAssigned;
             Assert.Equal("TAK", assigned);
+            JsonElement localJson = JsonSerializer.SerializeToElement(okResult.Value);
+            Assert.False(localJson.GetProperty("result").TryGetProperty("requestId", out _));
+            Assert.False(localJson.GetProperty("result").TryGetProperty("requestDateTime", out _));
             Assert.Equal(0, budget.CallCount);
         }
         finally
         {
             if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
         }
     }
 
@@ -199,6 +214,10 @@ public class MultiDayWhiteListManagerTests
         // 2. Drugie zapytanie - powinno trafić w cache (CallCount nadal 1), ale również przejść poprawnie
         var result2 = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
         Assert.Equal(200, (result2 as IStatusCodeHttpResult)?.StatusCode);
+        var cachedValue = Assert.IsAssignableFrom<IValueHttpResult>(result2);
+        JsonElement cachedJson = JsonSerializer.SerializeToElement(cachedValue.Value);
+        Assert.Equal("20261014-mf-test-123", cachedJson.GetProperty("result").GetProperty("requestId").GetString());
+        Assert.Equal("14-10-2026 18:00:00", cachedJson.GetProperty("result").GetProperty("requestDateTime").GetString());
         Assert.Equal(1, fakeHandler.CallCount);
         Assert.Equal(1, budget.CallCount);
         Assert.Equal(MfApiRequestCategory.Check, budget.LastCategory);
