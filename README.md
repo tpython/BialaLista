@@ -64,7 +64,7 @@ flowchart TD
     subgraph Sync ["Synchronizacja Plików Płaskich w Tle"]
         BlobCheck{"Azure Blob Storage (indeks + 2 sidecary + metadane?)"}
         BlobCheck -->|Tak| QuickLoad["Pobierz i zweryfikuj snapshot"]
-        BlobCheck -->|Nie| MfDownload["Pobierz .7z z plikplaski.mf.gov.pl (~240 MB)"]
+        BlobCheck -->|Nie| MfDownload["Pobierz .7z z wykazpodatnikowvat.mf.gov.pl/plikplaski (~250 MB)"]
         MfDownload --> StreamParser["FlatFileStreamParser (SharpCompress + Utf8JsonReader)"]
         StreamParser --> UploadBlob["Zapisz indeks, sidecary i metadane do Azure Blob Storage"]
     end
@@ -229,7 +229,7 @@ Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Fin
 
 | Kod błędu | Status HTTP | Opis |
 | :--- | :--- | :--- |
-| `WL-101`–`WL-103` | `400 Bad Request` | Brak daty, błędny format lub data przyszła. |
+| `WL-101`–`WL-103`, `WL-118` | `400 Bad Request` | Brak daty, błędny format, data przyszła lub sprzed zakresu rejestru (starsza niż 5 lat / przed 2019-09-01). |
 | `WL-104`–`WL-107` | `400 Bad Request` | Brak REGON-u, błędna długość, niedozwolone znaki lub suma kontrolna. |
 | `WL-108`–`WL-111` | `400 Bad Request` | Brak NRB, błędna długość, niedozwolone znaki lub suma kontrolna. |
 | `WL-112`–`WL-115` | `400 Bad Request` | Brak NIP-u, błędna długość, niedozwolone znaki lub suma kontrolna. |
@@ -237,7 +237,6 @@ Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Fin
 | `API-KEY-REQUIRED` | `401 Unauthorized` | Nowa trasa `search` lub WL2 wymaga skonfigurowanego klucza. |
 | `RATE-LIMIT` | `429 Too Many Requests` | Przekroczono dzienny limit zapytań dla danego klucza/IP lub serwer przetwarza więcej niż 16 równoległych zapytań. |
 | `CLIENT-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego limitu skonfigurowanego klucza klienta. |
-| `WL-500` | `502 Bad Gateway` | Błąd komunikacji z oficjalną bramką Ministerstwa Finansów w trybie Fallback. |
 | `MF-INVALID-INPUT` | `400 Bad Request` | Niepoprawny kształt żądania proxy. Błędne identyfikatory i daty przekazywane są do MF. |
 | `MF-API-QUOTA` | `429 Too Many Requests` | Wyczerpał się dzienny budżet odpowiedniej kategorii MF. |
 | `MF-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego licznika wywołań MF. |
@@ -252,7 +251,9 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 
 | Zmienna środowiskowa | Domyślna wartość | Opis |
 | :--- | :--- | :--- |
-| `MF_API_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/` | Bazowy adres oficjalnego API MF dla check fallback i proxy pozostałych metod. |
+| `MF_API_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/` | Bazowy adres hosta oficjalnego API MF dla check fallback i proxy pozostałych metod (bez końcowego `/api`). |
+| `MF_FLAT_FILE_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/plikplaski/` | Bazowy adres pobierania codziennych archiwów `.7z` pliku płaskiego MF. |
+| `CHECK_INCLUDE_LOCAL_METADATA` | `false` | Jeśli `true`, lokalna odpowiedź `check` zwraca także `requestDateTime` i lokalny `requestId` (`L...`). |
 | `MF_API_SEARCH_DAILY_REQUEST_LIMIT` | `90` | Dzienny limit metod `search`; zakres 1–100. |
 | `MF_API_CHECK_DAILY_REQUEST_LIMIT` | `4500` | Dzienny limit fallbacku `check`; zakres 1–5000. |
 | `MF_API_WL2_DAILY_REQUEST_LIMIT` | `45000` | Dzienny limit WL2 status; zakres 1–50000. |
@@ -280,7 +281,7 @@ CLIENT_QUOTAS="${CLIENT_API_KEY}:5000"
 przypisuje limit 5000 zapytań dziennie do losowego klucza klienta. Dla kolejnych klientów dodaj ich osobne, losowe klucze i limity, oddzielone przecinkiem lub średnikiem. Klucz i liczbę można rozdzielić dwukropkiem albo znakiem `=`. Przykład wywołania:
 
 ```bash
-curl "https://<adres-api>/k/${CLIENT_API_KEY}/api/check/nip/5260250995/bank-account/02102010260000140201648043"
+curl "https://<adres-api>/k/${CLIENT_API_KEY}/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$(date +%F)"
 ```
 
 Limity można przekazać jako `CLIENT_QUOTAS` albo skonfigurować w sekcji `ClientQuotas`. Repozytorium i skrypty nie zawierają domyślnych kluczy; skonfiguruj własne, losowe wartości przed użyciem nowych metod API. W GitHub Actions zapisz `CLIENT_QUOTAS` jako sekret repozytorium. Zmienna środowiskowa nadpisuje limit o tej samej nazwie, a pozostałe wpisy z konfiguracji nadal obowiązują.
@@ -570,7 +571,7 @@ sudo systemctl status bialalista-api
 sudo journalctl -u bialalista-api -f
 ```
 
-W `/etc/bialalista/bialalista.env` można ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI`, `TABLE_STORAGE_URI` i zaufane IP lub CIDR reverse proxy (`TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_NETWORKS`). Table jest wymagane przy każdym starcie w `Production` i zapewnia wspólne limity MF, kluczy oraz IP oraz trwały audyt tabelaryczny. Blob pozostaje opcjonalny.
+W `/etc/bialalista/bialalista.env` można ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI`, `TABLE_STORAGE_URI` i zaufane IP lub CIDR reverse proxy (`TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_NETWORKS`). Table jest wymagane przy każdym starcie w `Production` i zapewnia wspólne limity MF, kluczy oraz IP oraz trwały audyt tabelaryczny. Blob pozostaje opcjonalny. Poza Azure VM/ACA usługa `DefaultAzureCredential()` wymaga dodatkowo zmiennych Service Principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`).
 
 ### Budowanie obrazu Docker lokalnie:
 ```bash

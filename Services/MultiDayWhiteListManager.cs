@@ -1,6 +1,7 @@
 namespace WhiteListApi.Services;
 
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
@@ -25,13 +26,19 @@ public sealed record DaySnapshot(
 
 public sealed class MultiDayWhiteListManager : IDisposable
 {
+    private static readonly TimeZoneInfo PolandTimeZone = TimeZoneInfo.TryFindSystemTimeZoneById("Europe/Warsaw", out var timeZone)
+        ? timeZone
+        : TimeZoneInfo.Local;
+
     private readonly ConcurrentDictionary<string, DaySnapshot> _snapshots = new();
+    private readonly ConcurrentDictionary<string, InFlightFallbackLookup> _inFlightFallbackLookups = new(StringComparer.Ordinal);
     private readonly ReaderWriterLockSlim _snapshotLifetimeLock = new(LockRecursionPolicy.NoRecursion);
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IMemoryCache _fallbackCache;
     private readonly AuditLogChannelService _auditChannel;
     private readonly IMfApiRequestBudget _mfApiRequestBudget;
     private readonly TimeSpan _requestTimeout;
+    private readonly bool _includeLocalCheckMetadata;
     private readonly ILogger<MultiDayWhiteListManager> _logger;
 
     public MultiDayWhiteListManager(
@@ -47,6 +54,7 @@ public sealed class MultiDayWhiteListManager : IDisposable
         _auditChannel = auditChannel;
         _mfApiRequestBudget = mfApiRequestBudget;
         _requestTimeout = proxyOptions?.RequestTimeout ?? TimeSpan.FromSeconds(15);
+        _includeLocalCheckMetadata = proxyOptions?.IncludeLocalCheckMetadata ?? false;
         _logger = logger;
     }
 
@@ -179,22 +187,92 @@ public sealed class MultiDayWhiteListManager : IDisposable
         }
 
         string url = $"api/check/{idType}/{identifier}/bank-account/{bankAccount}?date={dateIso}";
-        using var requestTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        requestTimeoutCts.CancelAfter(_requestTimeout);
-        CancellationToken requestCt = requestTimeoutCts.Token;
         string fallbackRequestId = Guid.NewGuid().ToString("N");
+        InFlightFallbackLookup lookup = AcquireInFlightFallbackLookup(cacheKey, url, out bool isLeader);
+        try
+        {
+            FallbackOutcome outcome = await lookup.Task.WaitAsync(ct);
+            string auditSource = !isLeader && outcome.StatusCode == StatusCodes.Status200OK
+                ? "MF_CACHE"
+                : "MF_FALLBACK";
+            EnqueueFallbackCheckAudit(
+                fallbackRequestId,
+                dateIso,
+                identifier,
+                bankAccount,
+                outcome.AccountAssigned,
+                outcome.StatusCode,
+                outcome.MfRequestId,
+                auditSource);
+
+            return outcome.IsRawJson
+                ? Results.Content(outcome.Body, "application/json", statusCode: outcome.StatusCode)
+                : Results.Json(new { code = outcome.ErrorCode, message = outcome.ErrorMessage }, statusCode: outcome.StatusCode);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", 499, null);
+            throw;
+        }
+        finally
+        {
+            lookup.ReleaseWaiter();
+        }
+    }
+
+    private InFlightFallbackLookup AcquireInFlightFallbackLookup(string cacheKey, string url, out bool isLeader)
+    {
+        while (true)
+        {
+            if (_inFlightFallbackLookups.TryGetValue(cacheKey, out InFlightFallbackLookup? existing))
+            {
+                if (existing.TryAddWaiter())
+                {
+                    isLeader = false;
+                    return existing;
+                }
+
+                // Existing entry is shutting down after its last waiter left; remove and retry.
+                _inFlightFallbackLookups.TryRemove(new KeyValuePair<string, InFlightFallbackLookup>(cacheKey, existing));
+                continue;
+            }
+
+            var created = new InFlightFallbackLookup(_requestTimeout);
+            if (_inFlightFallbackLookups.TryAdd(cacheKey, created))
+            {
+                created.Start(async ct =>
+                {
+                    try
+                    {
+                        return await ExecuteMfFallbackRequestAsync(cacheKey, url, ct);
+                    }
+                    finally
+                    {
+                        _inFlightFallbackLookups.TryRemove(
+                            new KeyValuePair<string, InFlightFallbackLookup>(cacheKey, created));
+                    }
+                });
+                isLeader = true;
+                return created;
+            }
+        }
+    }
+
+    private async Task<FallbackOutcome> ExecuteMfFallbackRequestAsync(
+        string cacheKey,
+        string url,
+        CancellationToken requestCt)
+    {
         try
         {
             var client = _httpClientFactory.CreateClient("MfApi");
             DateOnly serviceDay = _mfApiRequestBudget.GetServiceDay();
             if (!await _mfApiRequestBudget.TryAcquireAsync(MfApiRequestCategory.Check, serviceDay, requestCt))
             {
-                EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status429TooManyRequests, null);
-                return Results.Json(new
-                {
-                    code = "MF-API-QUOTA",
-                    message = "Dzienny limit wywołań oficjalnego API MF został wyczerpany."
-                }, statusCode: StatusCodes.Status429TooManyRequests);
+                return FallbackOutcome.Error(
+                    StatusCodes.Status429TooManyRequests,
+                    "MF-API-QUOTA",
+                    "Dzienny limit wywołań oficjalnego API MF został wyczerpany.");
             }
 
             using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, requestCt);
@@ -231,13 +309,12 @@ public sealed class MultiDayWhiteListManager : IDisposable
                 if (!IsValidCheckSuccessResponse(document.RootElement, accountAssigned, mfRequestId, mfRequestDateTime))
                 {
                     _logger.LogWarning("Oficjalne API MF zwróciło JSON o niezgodnym schemacie check: {Url}", url);
-                    EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, accountAssigned,
-                        StatusCodes.Status502BadGateway, mfRequestId);
-                    return Results.Json(new
-                    {
-                        code = "WL-500",
-                        message = "Błąd komunikacji z bramką Ministerstwa Finansów."
-                    }, statusCode: StatusCodes.Status502BadGateway);
+                    return FallbackOutcome.Error(
+                        StatusCodes.Status502BadGateway,
+                        "MF-UPSTREAM-ERROR",
+                        "Błąd komunikacji z bramką Ministerstwa Finansów.",
+                        accountAssigned,
+                        mfRequestId);
                 }
 
                 _fallbackCache.Set(cacheKey, new CachedCheckResult(accountAssigned, mfRequestId, mfRequestDateTime), new MemoryCacheEntryOptions
@@ -245,67 +322,49 @@ public sealed class MultiDayWhiteListManager : IDisposable
                     AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6),
                     Size = Math.Max(1, (accountAssigned.Length + mfRequestId.Length + mfRequestDateTime.Length) * sizeof(char) + 32)
                 });
-
             }
 
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, accountAssigned,
-                (int)response.StatusCode, mfRequestId);
-            return Results.Content(content, "application/json", statusCode: (int)response.StatusCode);
+            return FallbackOutcome.Json((int)response.StatusCode, content, accountAssigned, mfRequestId);
         }
         catch (MfApiRequestBudgetUnavailableException ex)
         {
             _logger.LogError(ex, "Współdzielony licznik limitu API MF jest niedostępny.");
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status503ServiceUnavailable, null);
-            return Results.Json(new
-            {
-                code = "MF-QUOTA-UNAVAILABLE",
-                message = "Nie można bezpiecznie wykonać zapytania do oficjalnego API MF."
-            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+            return FallbackOutcome.Error(
+                StatusCodes.Status503ServiceUnavailable,
+                "MF-QUOTA-UNAVAILABLE",
+                "Nie można bezpiecznie wykonać zapytania do oficjalnego API MF.");
         }
         catch (Exception ex) when (ex is MfApiResponseTooLargeException or JsonException or InvalidDataException)
         {
             _logger.LogWarning(ex, "Odpowiedź check z API MF jest niepoprawna lub przekracza dozwolony rozmiar ({Url}).", url);
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
-            return Results.Json(new
-            {
-                code = "WL-500",
-                message = "Błąd komunikacji z bramką Ministerstwa Finansów."
-            }, statusCode: StatusCodes.Status502BadGateway);
+            return FallbackOutcome.Error(
+                StatusCodes.Status502BadGateway,
+                "MF-UPSTREAM-ERROR",
+                "Błąd komunikacji z bramką Ministerstwa Finansów.");
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", 499, null);
-            throw;
-        }
-        catch (OperationCanceledException) when (requestTimeoutCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (requestCt.IsCancellationRequested)
         {
             _logger.LogWarning("Przekroczono limit czasu zapytania do API MF ({Url}).", url);
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status504GatewayTimeout, null);
-            return Results.Json(new
-            {
-                code = "MF-TIMEOUT",
-                message = "Oficjalne API MF nie odpowiedziało w wymaganym czasie."
-            }, statusCode: StatusCodes.Status504GatewayTimeout);
+            return FallbackOutcome.Error(
+                StatusCodes.Status504GatewayTimeout,
+                "MF-TIMEOUT",
+                "Oficjalne API MF nie odpowiedziało w wymaganym czasie.");
         }
-        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException ex)
         {
             _logger.LogWarning(ex, "Połączenie z API MF zostało anulowane przed upływem skonfigurowanego limitu czasu ({Url}).", url);
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
-            return Results.Json(new
-            {
-                code = "WL-500",
-                message = "Błąd komunikacji z bramką Ministerstwa Finansów."
-            }, statusCode: StatusCodes.Status502BadGateway);
+            return FallbackOutcome.Error(
+                StatusCodes.Status502BadGateway,
+                "MF-UPSTREAM-ERROR",
+                "Błąd komunikacji z bramką Ministerstwa Finansów.");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             _logger.LogError(ex, "Błąd komunikacji z oficjalnym API MF ({Url}).", url);
-            EnqueueFallbackCheckAudit(fallbackRequestId, dateIso, identifier, bankAccount, "", StatusCodes.Status502BadGateway, null);
-            return Results.Json(new
-            {
-                code = "WL-500",
-                message = "Błąd komunikacji z bramką Ministerstwa Finansów."
-            }, statusCode: StatusCodes.Status502BadGateway);
+            return FallbackOutcome.Error(
+                StatusCodes.Status502BadGateway,
+                "MF-UPSTREAM-ERROR",
+                "Błąd komunikacji z bramką Ministerstwa Finansów.");
         }
     }
 
@@ -413,9 +472,40 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
             string assignedStr = accountMatched ? "TAK" : "NIE";
             string lookupMatch = accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE";
+            DateTime nowUtc = DateTime.UtcNow;
             string reqId = CreateLocalRequestId();
             var auditEntry = new AuditLogEntry(
-                reqId, DateTime.UtcNow.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN");
+                reqId, nowUtc.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN");
+
+            if (_includeLocalCheckMetadata)
+            {
+                string requestDateTime = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, PolandTimeZone)
+                    .ToString("dd-MM-yyyy HH:mm:ss", CultureInfo.InvariantCulture);
+
+                if (fallbackToNipOnly)
+                {
+                    return new LocalSnapshotCheckResult(Results.Ok(new
+                    {
+                        result = new
+                        {
+                            accountAssigned = assignedStr,
+                            lookupMatch,
+                            requestDateTime,
+                            requestId = reqId
+                        }
+                    }), auditEntry);
+                }
+
+                return new LocalSnapshotCheckResult(Results.Ok(new
+                {
+                    result = new
+                    {
+                        accountAssigned = assignedStr,
+                        requestDateTime,
+                        requestId = reqId
+                    }
+                }), auditEntry);
+            }
 
             if (fallbackToNipOnly)
             {
@@ -453,4 +543,95 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
     private sealed record CachedCheckResult(string AccountAssigned, string MfRequestId, string RequestDateTime);
     private sealed record LocalSnapshotCheckResult(IResult Response, AuditLogEntry AuditEntry);
+
+    private sealed record FallbackOutcome(
+        bool IsRawJson,
+        int StatusCode,
+        string Body,
+        string ErrorCode,
+        string ErrorMessage,
+        string AccountAssigned,
+        string? MfRequestId)
+    {
+        public static FallbackOutcome Json(int statusCode, string body, string accountAssigned, string? mfRequestId)
+            => new(true, statusCode, body, string.Empty, string.Empty, accountAssigned, mfRequestId);
+
+        public static FallbackOutcome Error(
+            int statusCode,
+            string errorCode,
+            string errorMessage,
+            string accountAssigned = "",
+            string? mfRequestId = null)
+            => new(false, statusCode, string.Empty, errorCode, errorMessage, accountAssigned, mfRequestId);
+    }
+
+    private sealed class InFlightFallbackLookup
+    {
+        private readonly object _sync = new();
+        private readonly CancellationTokenSource _cts;
+        private readonly TaskCompletionSource<FallbackOutcome> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool _completed;
+        private int _waiters = 1;
+
+        public InFlightFallbackLookup(TimeSpan timeout)
+        {
+            _cts = new CancellationTokenSource(timeout);
+        }
+
+        public Task<FallbackOutcome> Task => _tcs.Task;
+
+        public void Start(Func<CancellationToken, Task<FallbackOutcome>> work)
+        {
+            _ = ExecuteAsync(work);
+        }
+
+        private async Task ExecuteAsync(Func<CancellationToken, Task<FallbackOutcome>> work)
+        {
+            try
+            {
+                FallbackOutcome outcome = await work(_cts.Token);
+                _tcs.TrySetResult(outcome);
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                _tcs.TrySetCanceled(_cts.Token);
+            }
+            catch (Exception ex)
+            {
+                _tcs.TrySetException(ex);
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _completed = true;
+                    _cts.Dispose();
+                }
+            }
+        }
+
+        public bool TryAddWaiter()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _waiters);
+                if (current <= 0)
+                    return false;
+                if (Interlocked.CompareExchange(ref _waiters, current + 1, current) == current)
+                    return true;
+            }
+        }
+
+        public void ReleaseWaiter()
+        {
+            if (Interlocked.Decrement(ref _waiters) == 0)
+            {
+                lock (_sync)
+                {
+                    if (!_completed)
+                        _cts.Cancel();
+                }
+            }
+        }
+    }
 }

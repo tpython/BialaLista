@@ -128,6 +128,10 @@ TMPDIR=/var/lib/bialalista/tmp
 # CLIENT_QUOTAS=<wygenerowany_losowy_klucz>:5000
 # Wymagane w Production: wspólny budżet MF, limity klientów i trwały audyt.
 # Ustaw URI usługi Azure Table Storage przed instalacją.
+# Poza Azure VM/ACA ustaw poświadczenia Service Principal dla DefaultAzureCredential():
+# AZURE_TENANT_ID=
+# AZURE_CLIENT_ID=
+# AZURE_CLIENT_SECRET=
 # Opcjonalnie: trwałe kopie snapshotów w Blob Storage.
 # BLOB_STORAGE_URI=
 # TABLE_STORAGE_URI=

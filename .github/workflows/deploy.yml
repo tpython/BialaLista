@@ -17,6 +17,7 @@ env:
   CLIENT_QUOTAS: ${{ secrets.CLIENT_QUOTAS }}
   TRUSTED_PROXY_IPS: ${{ vars.TRUSTED_PROXY_IPS }}
   TRUSTED_PROXY_NETWORKS: ${{ vars.TRUSTED_PROXY_NETWORKS }}
+  MF_FLAT_FILE_BASE_URL: ${{ vars.MF_FLAT_FILE_BASE_URL }}
 
 jobs:
   test-and-deploy:
@@ -76,6 +77,9 @@ jobs:
           if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
             env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
           fi
+          if [[ -n "$MF_FLAT_FILE_BASE_URL" ]]; then
+            env_vars+=("MF_FLAT_FILE_BASE_URL=$MF_FLAT_FILE_BASE_URL")
+          fi
           az containerapp up \
             --name ${{ env.CONTAINER_APP_NAME }} \
             --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
@@ -84,6 +88,10 @@ jobs:
             --ingress external \
             --target-port 8080 \
             --env-vars "${env_vars[@]}"
+          az containerapp identity assign \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --system-assigned -o none
           az containerapp update \
             --name "$CONTAINER_APP_NAME" \
             --resource-group "$AZURE_RESOURCE_GROUP" \

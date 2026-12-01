@@ -85,22 +85,44 @@ public sealed class ClientQuotaMiddlewareTests
 
         for (int request = 0; request < 20; request++)
         {
-            var context = CreateContext("203.0.113.17");
+            var context = CreateContext("203.0.113.17", withEndpoint: true);
             await (request % 2 == 0 ? firstReplica : secondReplica).InvokeAsync(context);
             Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
         }
 
-        var rejectedContext = CreateContext("203.0.113.17");
+        var rejectedContext = CreateContext("203.0.113.17", withEndpoint: true);
         await secondReplica.InvokeAsync(rejectedContext);
 
         Assert.Equal(20, passedRequests);
         Assert.Equal(StatusCodes.Status429TooManyRequests, rejectedContext.Response.StatusCode);
     }
 
-    private static DefaultHttpContext CreateContext(string remoteIp)
+    [Fact]
+    public async Task UnmatchedRouteWithoutEndpoint_SkipsClientQuota()
+    {
+        var store = new CountingQuotaStore();
+        int passedRequests = 0;
+        var middleware = new ClientQuotaMiddleware(
+            _ => { passedRequests++; return Task.CompletedTask; },
+            store,
+            new Dictionary<string, int>(StringComparer.Ordinal),
+            TimeProvider.System,
+            NullLogger<ClientQuotaMiddleware>.Instance);
+        var context = CreateContext("203.0.113.17", withEndpoint: false);
+        context.Request.Path = "/favicon.ico";
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(1, passedRequests);
+        Assert.Equal(0, store.CallCount);
+    }
+
+    private static DefaultHttpContext CreateContext(string remoteIp, bool withEndpoint = false)
     {
         var context = new DefaultHttpContext();
         context.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
+        if (withEndpoint)
+            context.SetEndpoint(new Endpoint(_ => Task.CompletedTask, EndpointMetadataCollection.Empty, "check"));
         return context;
     }
 

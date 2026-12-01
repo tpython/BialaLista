@@ -19,6 +19,7 @@ public sealed record MfApiValidationError(string Code, string Message);
 public static class MfApiInputValidator
 {
     private const int MaxBatchSize = 30;
+    private static readonly DateOnly RegisterEpochDate = new(2019, 9, 1);
 
     public static MfApiValidationError? Validate(
         MfApiOperation operation,
@@ -39,6 +40,9 @@ public static class MfApiInputValidator
 
         if (isBatch && identifiers.Count > MaxBatchSize)
             return new MfApiValidationError("WL-130", "Przekroczono maksymalną liczbę argumentów zapytania.");
+
+        if (!isStatus && string.IsNullOrWhiteSpace(date))
+            return new MfApiValidationError("WL-101", "Pole 'data' nie może być puste.");
 
         return null;
     }
@@ -96,6 +100,8 @@ public static class MfApiInputValidator
             return new MfApiValidationError("WL-102", "Pole 'data' ma nieprawidłowy format.");
         if (parsedDate > today)
             return new MfApiValidationError("WL-103", "Data nie może być datą przyszłą.");
+        if (parsedDate < RegisterEpochDate || parsedDate < today.AddYears(-5))
+            return new MfApiValidationError("WL-118", "Data sprzed zakresu rejestru.");
 
         return null;
     }

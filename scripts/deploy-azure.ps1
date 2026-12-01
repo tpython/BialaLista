@@ -56,6 +56,22 @@ function Get-AzValue {
     return ([string]($result -join "`n")).Trim()
 }
 
+function Test-AzCommandSucceeded {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & az @Arguments 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     throw 'Nie znaleziono Azure CLI (az).'
 }
@@ -141,29 +157,16 @@ $requiredProviders = @(
 )
 
 foreach ($provider in $requiredProviders) {
-
     Write-Host "Sprawdzanie: $provider" -ForegroundColor Cyan
+    $status = Get-AzValue "Sprawdzanie dostawcy $provider" @(
+        'provider', 'show', '--namespace', $provider, '--query', 'registrationState', '-o', 'tsv'
+    )
 
-    $status = az provider show `
-        --namespace $provider `
-        --query registrationState `
-        -o tsv
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Nie mozna sprawdzic dostawcy $provider"
-    }
-
-    if ($status.Trim() -ne "Registered") {
-
+    if ($status -ne 'Registered') {
         Write-Host "Rejestrowanie: $provider" -ForegroundColor Yellow
-
-        az provider register `
-            --namespace $provider `
-            --wait
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "Nie udalo sie zarejestrowac $provider"
-        }
+        Invoke-AzChecked "Rejestrowanie dostawcy $provider" @(
+            'provider', 'register', '--namespace', $provider, '--wait'
+        )
     }
 
     Write-Host "$provider - OK" -ForegroundColor Green
@@ -237,21 +240,28 @@ if (-not $environmentExists) {
 Write-Host '[5/6] Budowanie obrazu / wdrazanie aplikacji...' -ForegroundColor Yellow
 $rootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
+$appEnvVars = @(
+    "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
+    "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
+    "AUDIT_TABLE_NAME=$AuditTableName",
+    "CLIENT_QUOTAS=$ClientQuotas",
+    'TZ=Europe/Warsaw',
+    'DOTNET_GCHeapHardLimit=0x20000000'
+)
+if (-not [string]::IsNullOrWhiteSpace($TrustedProxyIps)) {
+    $appEnvVars += "TRUSTED_PROXY_IPS=$TrustedProxyIps"
+}
+if (-not [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
+    $appEnvVars += "TRUSTED_PROXY_NETWORKS=$TrustedProxyNetworks"
+}
+
+$isLegacyWindowsPowerShell = ($PSVersionTable.PSVersion.Major -lt 6) -or
+    (($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 3) -and $IsWindows)
+if ($isLegacyWindowsPowerShell -and (@($appEnvVars | Where-Object { $_ -match '[,;]' }).Count -gt 0)) {
+    Write-Warning 'W starszym PowerShell (< 7.3) na Windows az.cmd moze dzielic argumenty zawierajace przecinki lub sredniki. W razie bledu uruchom skrypt w PowerShell 7.3+ (pwsh).'
+}
+
 if ($DeployMode -eq 'source') {
-    $sourceEnvVars = @(
-        "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-        "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-        "AUDIT_TABLE_NAME=$AuditTableName",
-        "CLIENT_QUOTAS=$ClientQuotas",
-        'TZ=Europe/Warsaw',
-        'DOTNET_GCHeapHardLimit=0x20000000'
-    )
-    if (-not [string]::IsNullOrWhiteSpace($TrustedProxyIps)) {
-        $sourceEnvVars += "TRUSTED_PROXY_IPS=$TrustedProxyIps"
-    }
-    if (-not [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
-        $sourceEnvVars += "TRUSTED_PROXY_NETWORKS=$TrustedProxyNetworks"
-    }
     Invoke-AzChecked 'Budowanie i wdrazanie aplikacji ze zrodel' (@(
         'containerapp', 'up',
         '--name', $ContainerAppName,
@@ -262,13 +272,12 @@ if ($DeployMode -eq 'source') {
         '--target-port', '8080',
         '--ingress', 'external',
         '--env-vars'
-    ) + $sourceEnvVars)
+    ) + $appEnvVars)
 } else {
     if ($DeployMode -eq 'build-image') {
-        $existingAcr = az acr show --name $AcrName --resource-group $AcrResourceGroup --query name -o tsv 2>$null
-        if ($LASTEXITCODE -ne 0) {
+        if (-not (Test-AzCommandSucceeded @('acr', 'show', '--name', $AcrName, '--resource-group', $AcrResourceGroup, '--query', 'name', '-o', 'tsv'))) {
             Invoke-AzChecked 'Tworzenie Azure Container Registry' @(
-            'acr', 'create', '--name', $AcrName, '--resource-group', $AcrResourceGroup,
+                'acr', 'create', '--name', $AcrName, '--resource-group', $AcrResourceGroup,
                 '--location', $Location, '--sku', 'Basic', '--admin-enabled', 'false', '-o', 'none'
             )
         }
@@ -285,8 +294,7 @@ if ($DeployMode -eq 'source') {
     )
     $acrServer = "$AcrName.azurecr.io"
     $pullIdentityName = "$ContainerAppName-acr-pull"
-    $existingIdentity = az identity show --name $pullIdentityName --resource-group $ResourceGroup --query name -o tsv 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Test-AzCommandSucceeded @('identity', 'show', '--name', $pullIdentityName, '--resource-group', $ResourceGroup, '--query', 'name', '-o', 'tsv'))) {
         Invoke-AzChecked 'Tworzenie Managed Identity do pobierania obrazu' @(
             'identity', 'create', '--name', $pullIdentityName,
             '--resource-group', $ResourceGroup, '--location', $Location, '-o', 'none'
@@ -311,8 +319,7 @@ if ($DeployMode -eq 'source') {
         )
     }
 
-    $existingApp = az containerapp show --name $ContainerAppName --resource-group $ResourceGroup --query name -o tsv 2>$null
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingApp)) {
+    if (Test-AzCommandSucceeded @('containerapp', 'show', '--name', $ContainerAppName, '--resource-group', $ResourceGroup, '--query', 'name', '-o', 'tsv')) {
         Invoke-AzChecked 'Przypisanie tozsamosci do pobierania obrazu' @(
             'containerapp', 'identity', 'assign', '--name', $ContainerAppName,
             '--resource-group', $ResourceGroup, '--system-assigned',
@@ -322,27 +329,22 @@ if ($DeployMode -eq 'source') {
             'containerapp', 'registry', 'set', '--name', $ContainerAppName,
             '--resource-group', $ResourceGroup, '--server', $acrServer, '--identity', $pullIdentityId
         )
-        Invoke-AzChecked 'Aktualizacja aplikacji do obrazu z ACR' @(
+        Invoke-AzChecked 'Aktualizacja aplikacji do obrazu z ACR' (@(
             'containerapp', 'update', '--name', $ContainerAppName,
-            '--resource-group', $ResourceGroup, '--image', $Image, '--set-env-vars',
-            "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-            "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-            "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000'
-        )
+            '--resource-group', $ResourceGroup, '--image', $Image,
+            '--cpu', '0.5', '--memory', '1.0Gi', '--min-replicas', '0', '--max-replicas', '2',
+            '--set-env-vars'
+        ) + $appEnvVars)
     } else {
-        Invoke-AzChecked 'Utworzenie aplikacji z obrazem ACR' @(
+        Invoke-AzChecked 'Utworzenie aplikacji z obrazem ACR' (@(
             'containerapp', 'create', '--name', $ContainerAppName,
             '--resource-group', $ResourceGroup, '--environment', $EnvironmentName,
             '--image', $Image, '--target-port', '8080', '--ingress', 'external',
+            '--cpu', '0.5', '--memory', '1.0Gi', '--min-replicas', '0', '--max-replicas', '2',
             '--system-assigned', '--user-assigned', $pullIdentityId,
             '--registry-server', $acrServer, '--registry-identity', $pullIdentityId,
-            '--env-vars',
-            "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-            "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-            "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-            'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000', '-o', 'none'
-        )
+            '--env-vars'
+        ) + $appEnvVars + @('-o', 'none'))
     }
     } else {
         $dockerHubServer = 'index.docker.io'
@@ -355,8 +357,7 @@ if ($DeployMode -eq 'source') {
             )
         }
 
-        $existingApp = az containerapp show --name $ContainerAppName --resource-group $ResourceGroup --query name -o tsv 2>$null
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingApp)) {
+        if (Test-AzCommandSucceeded @('containerapp', 'show', '--name', $ContainerAppName, '--resource-group', $ResourceGroup, '--query', 'name', '-o', 'tsv')) {
             if (-not [string]::IsNullOrWhiteSpace($DockerHubUsername)) {
                 Invoke-AzChecked 'Konfiguracja prywatnego repozytorium Docker Hub' @(
                     'containerapp', 'registry', 'set', '--name', $ContainerAppName,
@@ -364,27 +365,22 @@ if ($DeployMode -eq 'source') {
                     '--username', $DockerHubUsername, '--password', $DockerHubToken
                 )
             }
-            Invoke-AzChecked 'Aktualizacja aplikacji do obrazu Docker Hub' @(
+            Invoke-AzChecked 'Aktualizacja aplikacji do obrazu Docker Hub' (@(
                 'containerapp', 'update', '--name', $ContainerAppName,
-                '--resource-group', $ResourceGroup, '--image', $Image, '--set-env-vars',
-                "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-                "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-                "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000'
-            )
+                '--resource-group', $ResourceGroup, '--image', $Image,
+                '--cpu', '0.5', '--memory', '1.0Gi', '--min-replicas', '0', '--max-replicas', '2',
+                '--set-env-vars'
+            ) + $appEnvVars)
         } else {
             $createArguments = @(
                 'containerapp', 'create', '--name', $ContainerAppName,
                 '--resource-group', $ResourceGroup, '--environment', $EnvironmentName,
                 '--image', $Image, '--target-port', '8080', '--ingress', 'external',
+                '--cpu', '0.5', '--memory', '1.0Gi', '--min-replicas', '0', '--max-replicas', '2',
                 '--system-assigned'
             ) + $registryArguments + @(
-                '--env-vars',
-                "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
-                "TABLE_STORAGE_URI=https://$StorageAccount.table.core.windows.net/",
-                "AUDIT_TABLE_NAME=$AuditTableName", "CLIENT_QUOTAS=$ClientQuotas",
-                'TZ=Europe/Warsaw', 'DOTNET_GCHeapHardLimit=0x20000000', '-o', 'none'
-            )
+                '--env-vars'
+            ) + $appEnvVars + @('-o', 'none')
             Invoke-AzChecked 'Utworzenie aplikacji z obrazem Docker Hub' $createArguments
         }
     }
@@ -392,14 +388,15 @@ if ($DeployMode -eq 'source') {
 }
 
 Write-Host '[6/6] Managed Identity i RBAC...' -ForegroundColor Yellow
-# Podstawowa wersja "az containerapp up" nie obsluguje --system-assigned.
-# Tozsamosc nadajemy dopiero po utworzeniu Container App.
-Invoke-AzChecked 'Przypisanie system-assigned Managed Identity' @(
-    'containerapp', 'identity', 'assign',
-    '--name', $ContainerAppName,
-    '--resource-group', $ResourceGroup,
-    '--system-assigned', '-o', 'none'
-)
+if ($DeployMode -eq 'source') {
+    # Podstawowa wersja "az containerapp up" nie obsluguje --system-assigned ani limitow zasobow.
+    Invoke-AzChecked 'Przypisanie system-assigned Managed Identity' @(
+        'containerapp', 'identity', 'assign',
+        '--name', $ContainerAppName,
+        '--resource-group', $ResourceGroup,
+        '--system-assigned', '-o', 'none'
+    )
+}
 
 $principalId = Get-AzValue 'Odczyt Managed Identity' @(
     'containerapp', 'identity', 'show',
@@ -435,29 +432,20 @@ foreach ($role in $roleNames) {
     )
 }
 
-# Aktualizacja limitow zasobow po przypisaniu uprawnien tworzy nowa rewizje.
-# Samo nadanie RBAC moze wymagac czasu na propagacje.
-$containerUpdateArguments = @(
-    'containerapp', 'update',
-    '--name', $ContainerAppName,
-    '--resource-group', $ResourceGroup,
-    '--cpu', '0.5',
-    '--memory', '1.0Gi',
-    '--min-replicas', '0',
-    '--max-replicas', '2'
-)
-$trustedProxyEnvVars = @()
-if (-not [string]::IsNullOrWhiteSpace($TrustedProxyIps)) {
-    $trustedProxyEnvVars += "TRUSTED_PROXY_IPS=$TrustedProxyIps"
+if ($DeployMode -eq 'source') {
+    # Aktualizacja limitow zasobow po przypisaniu uprawnien tworzy nowa rewizje.
+    # Samo nadanie RBAC moze wymagac czasu na propagacje.
+    Invoke-AzChecked 'Konfiguracja CPU, pamieci i replik' @(
+        'containerapp', 'update',
+        '--name', $ContainerAppName,
+        '--resource-group', $ResourceGroup,
+        '--cpu', '0.5',
+        '--memory', '1.0Gi',
+        '--min-replicas', '0',
+        '--max-replicas', '2',
+        '-o', 'none'
+    )
 }
-if (-not [string]::IsNullOrWhiteSpace($TrustedProxyNetworks)) {
-    $trustedProxyEnvVars += "TRUSTED_PROXY_NETWORKS=$TrustedProxyNetworks"
-}
-if ($trustedProxyEnvVars.Count -gt 0) {
-    $containerUpdateArguments += @('--set-env-vars') + $trustedProxyEnvVars
-}
-$containerUpdateArguments += '-o', 'none'
-Invoke-AzChecked 'Konfiguracja CPU, pamieci, replik i zaufanych proxy' $containerUpdateArguments
 
 $fqdn = Get-AzValue 'Pobieranie adresu aplikacji' @(
     'containerapp', 'show',
@@ -471,5 +459,5 @@ if ([string]::IsNullOrWhiteSpace($fqdn)) {
 
 Write-Host "`nWdrozenie zasobow zakonczone. Endpoint: https://$fqdn" -ForegroundColor Green
 Write-Host "Sprawdzenie: Invoke-RestMethod -Uri https://$fqdn/healthz"
-Write-Host "Przyklad API: https://$fqdn/k/bc/api/check/nip/5260250995/bank-account/02102010260000140201648043"
+Write-Host "Przyklad API: https://$fqdn/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$((Get-Date).ToString('yyyy-MM-dd'))"
 Write-Host 'Uwaga: RBAC moze wymagac czasu na propagacje. Sprawdz healthz i logi kontenera.' -ForegroundColor Yellow

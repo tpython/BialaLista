@@ -7,7 +7,7 @@ using Azure.Data.Tables;
 
 public sealed class AzureTableMfApiRequestBudgetStore(TableClient tableClient) : IMfApiRequestBudgetStore, IClientQuotaStore, IDisposable
 {
-    private const int MaxConflictRetries = 32;
+    private const int MaxConflictRetries = 64;
     private const string SearchAndCheckBlockRowKey = "search-check-block";
     private readonly SemaphoreSlim _tableInitialization = new(1, 1);
     private volatile bool _tableInitialized;
@@ -125,8 +125,8 @@ public sealed class AzureTableMfApiRequestBudgetStore(TableClient tableClient) :
 
     private static Task DelayBeforeRetryAsync(int attempt, CancellationToken ct)
     {
-        int backoffMilliseconds = Math.Min(200, 5 * (1 << Math.Min(attempt, 5)));
-        int jitterMilliseconds = Random.Shared.Next(0, 26);
+        int backoffMilliseconds = Math.Min(100, 2 * (1 << Math.Min(attempt, 5)));
+        int jitterMilliseconds = Random.Shared.Next(0, 16);
         return Task.Delay(TimeSpan.FromMilliseconds(backoffMilliseconds + jitterMilliseconds), ct);
     }
 

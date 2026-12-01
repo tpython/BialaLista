@@ -9,11 +9,13 @@ public sealed class MfApiProxyOptions
     private static readonly Regex ValidTableName = new("^[A-Za-z][A-Za-z0-9]{2,62}$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public string ApiBaseUrl { get; init; } = "https://wykazpodatnikowvat.mf.gov.pl/";
+    public string FlatFileBaseUrl { get; init; } = "https://wykazpodatnikowvat.mf.gov.pl/plikplaski/";
     public int SearchDailyRequestLimit { get; init; } = 90;
     public int CheckDailyRequestLimit { get; init; } = 4_500;
     public int Wl2DailyRequestLimit { get; init; } = 45_000;
     public int RequestTimeoutSeconds { get; init; } = 15;
     public string QuotaTableName { get; init; } = "mfapiquota";
+    public bool IncludeLocalCheckMetadata { get; init; }
     public TimeSpan RequestTimeout => TimeSpan.FromSeconds(RequestTimeoutSeconds);
 
     public static MfApiProxyOptions Load(IConfiguration configuration)
@@ -29,15 +31,66 @@ public sealed class MfApiProxyOptions
         if (!ValidTableName.IsMatch(tableName))
             throw new InvalidOperationException("MF_API_QUOTA_TABLE_NAME musi mieć 3–63 znaki, zaczynać się literą i zawierać wyłącznie litery oraz cyfry.");
 
+        string apiBaseUrl = ParseBaseUrl(
+            configuration["MF_API_BASE_URL"],
+            "MF_API_BASE_URL",
+            "https://wykazpodatnikowvat.mf.gov.pl/",
+            rejectTrailingApiSegment: true);
+        string flatFileBaseUrl = ParseBaseUrl(
+            configuration["MF_FLAT_FILE_BASE_URL"],
+            "MF_FLAT_FILE_BASE_URL",
+            "https://wykazpodatnikowvat.mf.gov.pl/plikplaski/",
+            rejectTrailingApiSegment: false);
+        bool includeLocalCheckMetadata = ParseBool(
+            configuration["CHECK_INCLUDE_LOCAL_METADATA"],
+            "CHECK_INCLUDE_LOCAL_METADATA");
+
         return new MfApiProxyOptions
         {
-            ApiBaseUrl = configuration["MF_API_BASE_URL"] ?? "https://wykazpodatnikowvat.mf.gov.pl/",
+            ApiBaseUrl = apiBaseUrl,
+            FlatFileBaseUrl = flatFileBaseUrl,
             SearchDailyRequestLimit = searchDailyLimit,
             CheckDailyRequestLimit = checkDailyLimit,
             Wl2DailyRequestLimit = wl2DailyLimit,
             RequestTimeoutSeconds = timeoutSeconds,
-            QuotaTableName = tableName
+            QuotaTableName = tableName,
+            IncludeLocalCheckMetadata = includeLocalCheckMetadata
         };
+    }
+
+    private static string ParseBaseUrl(
+        string? configuredValue,
+        string key,
+        string defaultValue,
+        bool rejectTrailingApiSegment)
+    {
+        string raw = string.IsNullOrWhiteSpace(configuredValue) ? defaultValue : configuredValue.Trim();
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out Uri? uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException($"{key} musi być poprawnym adresem URL HTTP lub HTTPS.");
+        }
+
+        string trimmedPath = uri.AbsolutePath.TrimEnd('/');
+        if (rejectTrailingApiSegment && trimmedPath.Equals("/api", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"{key} musi wskazywać katalog główny hosta (bez '/api'), np. 'https://wykazpodatnikowvat.mf.gov.pl/'.");
+        }
+
+        string normalized = uri.ToString();
+        return normalized.EndsWith('/') ? normalized : normalized + "/";
+    }
+
+    private static bool ParseBool(string? configuredValue, string key)
+    {
+        if (string.IsNullOrWhiteSpace(configuredValue))
+            return false;
+
+        if (bool.TryParse(configuredValue.Trim(), out bool parsed))
+            return parsed;
+
+        throw new InvalidOperationException($"{key} musi mieć wartość 'true' albo 'false'.");
     }
 
     private static int ParseLimit(string? configuredValue, string key, int defaultValue, int maxValue)

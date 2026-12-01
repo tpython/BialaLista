@@ -219,22 +219,22 @@ fi
 echo "[5/6] Budowanie obrazu / wdrażanie aplikacji..."
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-if [[ "$DEPLOY_MODE" == "source" ]]; then
-  source_env_vars=(
-    "BLOB_STORAGE_URI=https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}"
-    "TABLE_STORAGE_URI=https://${STORAGE_ACCOUNT}.table.core.windows.net/"
-    "AUDIT_TABLE_NAME=${AUDIT_TABLE_NAME}"
-    "CLIENT_QUOTAS=${CLIENT_QUOTAS}"
-    "TZ=Europe/Warsaw"
-    "DOTNET_GCHeapHardLimit=0x20000000"
-  )
-  if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
-    source_env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
-  fi
-  if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
-    source_env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
-  fi
+app_env_vars=(
+  "BLOB_STORAGE_URI=https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}"
+  "TABLE_STORAGE_URI=https://${STORAGE_ACCOUNT}.table.core.windows.net/"
+  "AUDIT_TABLE_NAME=${AUDIT_TABLE_NAME}"
+  "CLIENT_QUOTAS=${CLIENT_QUOTAS}"
+  "TZ=Europe/Warsaw"
+  "DOTNET_GCHeapHardLimit=0x20000000"
+)
+if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
+  app_env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
+fi
+if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
+  app_env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
+fi
 
+if [[ "$DEPLOY_MODE" == "source" ]]; then
   az_checked 'Budowanie i wdrażanie aplikacji ze źródeł' containerapp up \
     --name "${CONTAINER_APP_NAME}" \
     --resource-group "${RESOURCE_GROUP}" \
@@ -243,7 +243,7 @@ if [[ "$DEPLOY_MODE" == "source" ]]; then
     --source "${ROOT_DIR}" \
     --target-port 8080 \
     --ingress external \
-    --env-vars "${source_env_vars[@]}"
+    --env-vars "${app_env_vars[@]}"
 else
   if [[ "$DEPLOY_MODE" == "build-image" ]]; then
     if ! az acr show --name "$ACR_NAME" --resource-group "$ACR_RESOURCE_GROUP" -o none 2>/dev/null; then
@@ -289,23 +289,17 @@ else
       --server "$ACR_SERVER" --identity "$PULL_IDENTITY_ID"
     az_checked 'Aktualizacja aplikacji do obrazu z ACR' containerapp update \
       --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
-      --image "$IMAGE" --set-env-vars \
-        BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
-        TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
-        AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000
+      --image "$IMAGE" --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 2 \
+      --set-env-vars "${app_env_vars[@]}"
   else
     az_checked 'Utworzenie aplikacji z obrazem ACR' containerapp create \
       --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
       --environment "$ENVIRONMENT_NAME" --image "$IMAGE" \
       --target-port 8080 --ingress external \
+      --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 2 \
       --system-assigned --user-assigned "$PULL_IDENTITY_ID" \
       --registry-server "$ACR_SERVER" --registry-identity "$PULL_IDENTITY_ID" \
-      --env-vars \
-        BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
-        TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
-        AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-        TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000 -o none
+      --env-vars "${app_env_vars[@]}" -o none
   fi
   else
     DOCKERHUB_SERVER="index.docker.io"
@@ -324,32 +318,29 @@ else
       fi
       az_checked 'Aktualizacja aplikacji do obrazu Docker Hub' containerapp update \
         --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
-        --image "$IMAGE" --set-env-vars \
-          BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
-          TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
-          AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000
+        --image "$IMAGE" --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 2 \
+        --set-env-vars "${app_env_vars[@]}"
     else
       az_checked 'Utworzenie aplikacji z obrazem Docker Hub' containerapp create \
         --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" \
         --environment "$ENVIRONMENT_NAME" --image "$IMAGE" \
-        --target-port 8080 --ingress external --system-assigned \
+        --target-port 8080 --ingress external \
+        --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 2 \
+        --system-assigned \
         "${REGISTRY_ARGS[@]}" \
-        --env-vars \
-          BLOB_STORAGE_URI="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}" \
-          TABLE_STORAGE_URI="https://${STORAGE_ACCOUNT}.table.core.windows.net/" \
-          AUDIT_TABLE_NAME="${AUDIT_TABLE_NAME}" CLIENT_QUOTAS="${CLIENT_QUOTAS}" \
-          TZ=Europe/Warsaw DOTNET_GCHeapHardLimit=0x20000000 -o none
+        --env-vars "${app_env_vars[@]}" -o none
     fi
   fi
   echo "Używany obraz: ${IMAGE}"
 fi
 
 echo "[6/6] Managed Identity i RBAC..."
-az_checked 'Przypisanie system-assigned Managed Identity' containerapp identity assign \
-  --name "$CONTAINER_APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --system-assigned -o none
+if [[ "$DEPLOY_MODE" == "source" ]]; then
+  az_checked 'Przypisanie system-assigned Managed Identity' containerapp identity assign \
+    --name "$CONTAINER_APP_NAME" \
+    --resource-group "$RESOURCE_GROUP" \
+    --system-assigned -o none
+fi
 
 PRINCIPAL_ID=$(az_value 'Odczyt Managed Identity' containerapp identity show \
   --name "$CONTAINER_APP_NAME" \
@@ -378,26 +369,15 @@ for role in "${ROLE_NAMES[@]}"; do
     --scope "$STORAGE_ID" -o none
 done
 
-container_update_args=(
-  --name "$CONTAINER_APP_NAME"
-  --resource-group "$RESOURCE_GROUP"
-  --cpu 0.5
-  --memory 1.0Gi
-  --min-replicas 0
-  --max-replicas 2
-)
-trusted_proxy_env_vars=()
-if [[ -n "$TRUSTED_PROXY_IPS" ]]; then
-  trusted_proxy_env_vars+=("TRUSTED_PROXY_IPS=$TRUSTED_PROXY_IPS")
+if [[ "$DEPLOY_MODE" == "source" ]]; then
+  az_checked 'Konfiguracja CPU, pamięci i replik' containerapp update \
+    --name "$CONTAINER_APP_NAME" \
+    --resource-group "$RESOURCE_GROUP" \
+    --cpu 0.5 \
+    --memory 1.0Gi \
+    --min-replicas 0 \
+    --max-replicas 2 -o none
 fi
-if [[ -n "$TRUSTED_PROXY_NETWORKS" ]]; then
-  trusted_proxy_env_vars+=("TRUSTED_PROXY_NETWORKS=$TRUSTED_PROXY_NETWORKS")
-fi
-if ((${#trusted_proxy_env_vars[@]} > 0)); then
-  container_update_args+=(--set-env-vars "${trusted_proxy_env_vars[@]}")
-fi
-az_checked 'Konfiguracja CPU, pamięci, replik i zaufanych proxy' containerapp update \
-  "${container_update_args[@]}" -o none
 
 FQDN=$(az_value 'Pobieranie adresu aplikacji' containerapp show \
   --name "$CONTAINER_APP_NAME" \
@@ -410,5 +390,5 @@ fi
 
 echo "Wdrożenie zasobów zakończone. Endpoint: https://${FQDN}"
 echo "Sprawdzenie: curl -i https://${FQDN}/healthz"
-echo "Przykład API: https://${FQDN}/k/bc/api/check/nip/5260250995/bank-account/02102010260000140201648043"
+echo "Przykład API: https://${FQDN}/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$(date +%F)"
 echo "Uwaga: RBAC może wymagać czasu na propagację. Sprawdź healthz i logi kontenera."

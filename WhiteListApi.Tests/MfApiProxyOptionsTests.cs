@@ -14,11 +14,45 @@ public sealed class MfApiProxyOptionsTests
         MfApiProxyOptions options = MfApiProxyOptions.Load(configuration);
 
         Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/", options.ApiBaseUrl);
+        Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/plikplaski/", options.FlatFileBaseUrl);
         Assert.Equal(90, options.SearchDailyRequestLimit);
         Assert.Equal(4_500, options.CheckDailyRequestLimit);
         Assert.Equal(45_000, options.Wl2DailyRequestLimit);
         Assert.Equal(15, options.RequestTimeoutSeconds);
         Assert.Equal("mfapiquota", options.QuotaTableName);
+        Assert.False(options.IncludeLocalCheckMetadata);
+    }
+
+    [Theory]
+    [InlineData("https://wykazpodatnikowvat.mf.gov.pl/api")]
+    [InlineData("https://wykazpodatnikowvat.mf.gov.pl/api/")]
+    [InlineData("not-a-url")]
+    public void LoadRejectsInvalidApiBaseUrl(string url)
+    {
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["MF_API_BASE_URL"] = url })
+            .Build();
+
+        Assert.Throws<InvalidOperationException>(() => MfApiProxyOptions.Load(configuration));
+    }
+
+    [Fact]
+    public void LoadNormalizesTrailingSlashAndParsesCheckMetadataFlag()
+    {
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["MF_API_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl",
+                ["MF_FLAT_FILE_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl/plikplaski",
+                ["CHECK_INCLUDE_LOCAL_METADATA"] = "true"
+            })
+            .Build();
+
+        MfApiProxyOptions options = MfApiProxyOptions.Load(configuration);
+
+        Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/", options.ApiBaseUrl);
+        Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/plikplaski/", options.FlatFileBaseUrl);
+        Assert.True(options.IncludeLocalCheckMetadata);
     }
 
     [Fact]

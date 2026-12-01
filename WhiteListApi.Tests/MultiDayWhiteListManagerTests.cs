@@ -328,6 +328,165 @@ public class MultiDayWhiteListManagerTests
         Assert.Equal(0, fakeHandler.CallCount);
     }
 
+    [Fact]
+    public async Task CheckAccountAsync_IncludesSyntheticMetadata_WhenOptionEnabled()
+    {
+        string dateIso = "2026-10-14";
+        string rawDate = "20261014";
+        string nip = "5260250995";
+        string account = "94102010260000140201648043";
+
+        Span<byte> fullHash = stackalloc byte[64];
+        WhiteListHasher.ComputeFullHash(rawDate, nip, account, fullHash, iterations: 10);
+        UInt128 hash = BinaryPrimitives.ReadUInt128BigEndian(fullHash[..16]);
+
+        string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
+        try
+        {
+            byte[] bytes = new byte[16];
+            MemoryMarshal.Write(bytes, in hash);
+            File.WriteAllBytes(tempBin, bytes);
+            File.WriteAllBytes(suffixPath, fullHash[16..].ToArray());
+            byte[] orderBytes = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(orderBytes, int.MinValue);
+            File.WriteAllBytes(orderPath, orderBytes);
+
+            var cache = new MemoryCache(new MemoryCacheOptions());
+            var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+            var options = new WhiteListApi.Configuration.MfApiProxyOptions { IncludeLocalCheckMetadata = true };
+            using var manager = new MultiDayWhiteListManager(
+                new DummyHttpClientFactory(),
+                cache,
+                auditService,
+                NullLogger<MultiDayWhiteListManager>.Instance,
+                new StubMfApiRequestBudget(true),
+                options);
+
+            manager.RegisterOrUpdateDay(dateIso, tempBin, 10, [], expectedHashCount: 1);
+
+            var result = await manager.CheckAccountAsync(nip, account, dateIso, "nip", CancellationToken.None);
+            var okResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
+            JsonElement json = JsonSerializer.SerializeToElement(okResult.Value);
+            string requestId = json.GetProperty("result").GetProperty("requestId").GetString()!;
+            string requestDateTime = json.GetProperty("result").GetProperty("requestDateTime").GetString()!;
+
+            Assert.StartsWith("L", requestId, StringComparison.Ordinal);
+            Assert.True(requestId.Length <= 18);
+            Assert.Equal(19, requestDateTime.Length);
+        }
+        finally
+        {
+            if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
+        }
+    }
+
+    [Fact]
+    public async Task CheckAccountAsync_CoalescesConcurrentUncachedFallbackLookups()
+    {
+        string mfJson = """
+        {
+            "result": {
+                "requestId": "20261014-single-flight",
+                "accountAssigned": "TAK",
+                "requestDateTime": "14-10-2026 18:00:00"
+            }
+        }
+        """;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new DelayedHttpMessageHandler(mfJson, entered, gate);
+        var clientFactory = new MockHttpClientFactory(new HttpClient(handler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        var budget = new StubMfApiRequestBudget(true);
+        using var manager = new MultiDayWhiteListManager(
+            clientFactory,
+            cache,
+            auditService,
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            budget);
+
+        Task<IResult> first = manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
+        await entered.Task;
+        Task<IResult> second = manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
+        gate.SetResult();
+
+        IResult[] results = await Task.WhenAll(first, second);
+
+        Assert.All(results, r => Assert.Equal(200, (r as IStatusCodeHttpResult)?.StatusCode));
+        Assert.Equal(1, handler.CallCount);
+        Assert.Equal(1, budget.CallCount);
+    }
+
+    [Fact]
+    public async Task CheckAccountAsync_CancelsUpstreamCall_WhenSoleCallerCancels()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upstreamCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new CancellableHttpMessageHandler(entered, upstreamCancelled);
+        var clientFactory = new MockHttpClientFactory(new HttpClient(handler) { BaseAddress = new Uri("https://mock.mf.gov.pl/") });
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+        using var manager = new MultiDayWhiteListManager(
+            clientFactory,
+            cache,
+            auditService,
+            NullLogger<MultiDayWhiteListManager>.Instance,
+            new StubMfApiRequestBudget(true));
+        using var cts = new CancellationTokenSource();
+
+        Task<IResult> requestTask = manager.CheckAccountAsync(
+            "5260250995", "94102010260000140201648043", "2026-10-14", "nip", cts.Token);
+        await entered.Task;
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => requestTask);
+        await upstreamCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    private sealed class CancellableHttpMessageHandler(
+        TaskCompletionSource entered,
+        TaskCompletionSource upstreamCancelled) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            entered.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+            }
+            catch (OperationCanceledException)
+            {
+                upstreamCancelled.TrySetResult();
+                throw;
+            }
+        }
+    }
+
+    private sealed class DelayedHttpMessageHandler(
+        string responseBody,
+        TaskCompletionSource entered,
+        TaskCompletionSource gate) : HttpMessageHandler
+    {
+        public int CallCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            entered.TrySetResult();
+            await gate.Task.WaitAsync(cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(responseBody, System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
     private sealed class StubMfApiRequestBudget(bool allowed) : IMfApiRequestBudget
     {
         public int CallCount { get; private set; }

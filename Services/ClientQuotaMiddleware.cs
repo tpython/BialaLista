@@ -24,9 +24,16 @@ public sealed class ClientQuotaMiddleware(
             return;
         }
 
+        Endpoint? endpoint = context.GetEndpoint();
+        if (endpoint is null)
+        {
+            await next(context);
+            return;
+        }
+
         string partitionKey = ClientRateLimitKeyResolver.Resolve(context, clientQuotas);
         bool isConfiguredClient = partitionKey.StartsWith("key:", StringComparison.Ordinal);
-        bool keyRequired = context.GetEndpoint()?.Metadata.GetMetadata<ClientApiKeyRequiredMetadata>() is not null;
+        bool keyRequired = endpoint.Metadata.GetMetadata<ClientApiKeyRequiredMetadata>() is not null;
         if (keyRequired && !isConfiguredClient)
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;

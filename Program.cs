@@ -67,20 +67,25 @@ builder.Services.AddHttpClient("MfApi", client =>
 builder.Services.AddHttpClient("MfFlatFile", client =>
 {
     client.Timeout = TimeSpan.FromMinutes(10);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("WhiteListProxy/1.0");
 });
 
 // 6. Azure Blob & Table Storage Client (Managed Identity)
 string? blobServiceUri = builder.Configuration["BLOB_STORAGE_URI"] ?? Environment.GetEnvironmentVariable("BLOB_STORAGE_URI");
-if (!string.IsNullOrEmpty(blobServiceUri))
-{
-    builder.Services.AddSingleton(_ => new BlobContainerClient(new Uri(blobServiceUri), new DefaultAzureCredential()));
-}
-
 string? tableServiceUri = builder.Configuration["TABLE_STORAGE_URI"] ?? Environment.GetEnvironmentVariable("TABLE_STORAGE_URI");
 if (string.IsNullOrWhiteSpace(tableServiceUri) && !builder.Environment.IsDevelopment())
 {
     throw new InvalidOperationException(
         "TABLE_STORAGE_URI jest wymagane poza środowiskiem Development, aby zapewnić współdzielone limity i fallback do API MF.");
+}
+
+DefaultAzureCredential? azureCredential = !string.IsNullOrEmpty(blobServiceUri) || !string.IsNullOrWhiteSpace(tableServiceUri)
+    ? new DefaultAzureCredential()
+    : null;
+
+if (!string.IsNullOrEmpty(blobServiceUri))
+{
+    builder.Services.AddSingleton(_ => new BlobContainerClient(new Uri(blobServiceUri), azureCredential!));
 }
 
 if (!string.IsNullOrWhiteSpace(tableServiceUri))
@@ -89,7 +94,7 @@ if (!string.IsNullOrWhiteSpace(tableServiceUri))
         builder.Configuration["AUDIT_TABLE_NAME"],
         "whitelistAudit",
         "AUDIT_TABLE_NAME");
-    builder.Services.AddSingleton(_ => new TableClient(new Uri(tableServiceUri), tableName, new DefaultAzureCredential()));
+    builder.Services.AddSingleton(_ => new TableClient(new Uri(tableServiceUri), tableName, azureCredential!));
 }
 
 // Osobne dzienne budżety dla metod search, check i WL2 status.
@@ -98,7 +103,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 if (!string.IsNullOrWhiteSpace(tableServiceUri))
 {
     builder.Services.AddSingleton(_ => new AzureTableMfApiRequestBudgetStore(
-        new TableClient(new Uri(tableServiceUri), mfApiProxyOptions.QuotaTableName, new DefaultAzureCredential())));
+        new TableClient(new Uri(tableServiceUri), mfApiProxyOptions.QuotaTableName, azureCredential!)));
     builder.Services.AddSingleton<IMfApiRequestBudgetStore>(sp => sp.GetRequiredService<AzureTableMfApiRequestBudgetStore>());
     builder.Services.AddSingleton<IClientQuotaStore>(sp => sp.GetRequiredService<AzureTableMfApiRequestBudgetStore>());
 }
@@ -141,9 +146,22 @@ builder.Services.AddRateLimiter(options =>
         if (httpContext.Request.Path.StartsWithSegments("/healthz"))
             return RateLimitPartition.GetNoLimiter("healthz");
 
-        return RateLimitPartition.GetConcurrencyLimiter("CpuRamGuard", _ => new ConcurrencyLimiterOptions
+        string path = httpContext.Request.Path.Value ?? string.Empty;
+        bool isProxyUpstreamRoute = path.Contains("/api/search/", StringComparison.OrdinalIgnoreCase)
+            || path.Contains("/api2/status/", StringComparison.OrdinalIgnoreCase);
+
+        if (isProxyUpstreamRoute)
         {
-            PermitLimit = 16,
+            return RateLimitPartition.GetConcurrencyLimiter("MfUpstream", _ => new ConcurrencyLimiterOptions
+            {
+                PermitLimit = 8,
+                QueueLimit = 0
+            });
+        }
+
+        return RateLimitPartition.GetConcurrencyLimiter("LocalAndCheck", _ => new ConcurrencyLimiterOptions
+        {
+            PermitLimit = 32,
             QueueLimit = 0
         });
     });

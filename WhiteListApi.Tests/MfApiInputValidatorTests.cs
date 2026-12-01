@@ -24,9 +24,10 @@ public sealed class MfApiInputValidatorTests
     [InlineData(MfApiOperation.SearchNips)]
     [InlineData(MfApiOperation.SearchRegon)]
     [InlineData(MfApiOperation.SearchRegons)]
-    public void Validate_LeavesDateValidationToMf(MfApiOperation operation)
+    public void Validate_RequiresNonEmptyDateForSearch_AndLeavesFormatValidationToMf(MfApiOperation operation)
     {
-        Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], null));
+        Assert.Equal("WL-101", MfApiInputValidator.Validate(operation, ["5260250995"], null)?.Code);
+        Assert.Equal("WL-101", MfApiInputValidator.Validate(operation, ["5260250995"], "   ")?.Code);
         Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], "2026-02-30"));
         Assert.Null(MfApiInputValidator.Validate(operation, ["5260250995"], "30-11-2026"));
     }

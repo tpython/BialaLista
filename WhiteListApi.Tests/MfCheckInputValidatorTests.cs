@@ -26,6 +26,8 @@ public sealed class MfCheckInputValidatorTests
     [InlineData("nip", "5260250995", "94102010260000140201648043", null, "WL-101")]
     [InlineData("nip", "5260250995", "94102010260000140201648043", "30-11-2026", "WL-102")]
     [InlineData("nip", "5260250995", "94102010260000140201648043", "2026-12-02", "WL-103")]
+    [InlineData("nip", "5260250995", "94102010260000140201648043", "2021-11-30", "WL-118")]
+    [InlineData("nip", "5260250995", "94102010260000140201648043", "2019-08-31", "WL-118")]
     public void ValidateCheck_ReturnsTheDocumentedMfCode(
         string idType,
         string? identifier,
@@ -40,11 +42,12 @@ public sealed class MfCheckInputValidatorTests
     }
 
     [Theory]
-    [InlineData("nip", ValidNip)]
-    [InlineData("regon", ValidRegon)]
-    public void ValidateCheck_AcceptsValidInput(string idType, string identifier)
+    [InlineData("nip", ValidNip, "2026-11-30")]
+    [InlineData("regon", ValidRegon, "2026-11-30")]
+    [InlineData("nip", ValidNip, "2021-12-01")]
+    public void ValidateCheck_AcceptsValidInput(string idType, string identifier, string date)
     {
         Assert.Null(MfApiInputValidator.ValidateCheck(
-            identifier, idType, ValidNrb, "2026-11-30", Today));
+            identifier, idType, ValidNrb, date, Today));
     }
 }

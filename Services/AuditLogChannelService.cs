@@ -32,6 +32,8 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
     private readonly BlobContainerClient? _blobContainer;
     private readonly TableClient? _tableClient;
     private readonly ILogger<AuditLogChannelService> _logger;
+    private readonly SemaphoreSlim _storageInitializationLock = new(1, 1);
+    private volatile bool _storageInitialized;
     private long _failedStorageEntryCount;
     private long _droppedEntryCount;
 
@@ -69,8 +71,10 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // 1. Inicjalizacja zasobów w chmurze (CreateIfNotExists)
-        await InitializeStorageAsync(stoppingToken);
+        if (_blobContainer is null && _tableClient is null)
+            _logger.LogWarning("Brak skonfigurowanego Blob i Table Storage dla audytu; wpisy audytowe nie będą utrwalane.");
+        else
+            await TryInitializeStorageBestEffortAsync(stoppingToken);
 
         var batch = new List<AuditLogEntry>(500);
         while (!stoppingToken.IsCancellationRequested)
@@ -132,18 +136,39 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
         await DrainRemainingLogsAsync(batch);
     }
 
-    private async Task InitializeStorageAsync(CancellationToken ct)
+    private async Task TryInitializeStorageBestEffortAsync(CancellationToken ct)
     {
         try
         {
+            await EnsureStorageInitializedAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Ostrzeżenie podczas inicjalizacji kontenera Blob lub Table Storage; ponowię przy zapisie paczki.");
+        }
+    }
+
+    private async Task EnsureStorageInitializedAsync(CancellationToken ct)
+    {
+        if (_storageInitialized)
+            return;
+
+        await _storageInitializationLock.WaitAsync(ct);
+        try
+        {
+            if (_storageInitialized)
+                return;
+
             if (_blobContainer is not null)
                 await _blobContainer.CreateIfNotExistsAsync(cancellationToken: ct);
             if (_tableClient is not null)
                 await _tableClient.CreateIfNotExistsAsync(cancellationToken: ct);
+
+            _storageInitialized = true;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        finally
         {
-            _logger.LogWarning(ex, "Ostrzeżenie podczas inicjalizacji kontenera Blob lub Table Storage.");
+            _storageInitializationLock.Release();
         }
     }
 
@@ -153,10 +178,9 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
             return;
 
         if (_blobContainer is null && _tableClient is null)
-        {
-            RecordStorageFailure(batch.Count, null);
             return;
-        }
+
+        await EnsureStorageInitializedAsync(ct);
 
         string? blobName = null;
         BinaryData? blobPayload = null;
@@ -350,5 +374,11 @@ public sealed class AuditLogChannelService : BackgroundService, IAuditLogSink
             "Trwały zapis audytu nie powiódł się dla {BatchEntryCount} wpisów. Łączna liczba wpisów bez potwierdzonego zapisu: {FailedStorageEntryCount}.",
             count,
             failed);
+    }
+
+    public override void Dispose()
+    {
+        _storageInitializationLock.Dispose();
+        base.Dispose();
     }
 }

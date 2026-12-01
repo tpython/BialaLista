@@ -64,5 +64,5 @@ public static class MfApiProxyEndpoints
         await proxy.ForwardAsync(context, operation, identifiers, date, ct);
     }
 
-    private static string[] SplitList(string values) => values.Split(',', StringSplitOptions.None);
+    private static string[] SplitList(string values) => values.Split(',', StringSplitOptions.TrimEntries);
 }

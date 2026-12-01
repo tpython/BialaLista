@@ -138,4 +138,62 @@ public class FlatFileStreamParserTests
             if (File.Exists(orderPath)) File.Delete(orderPath);
         }
     }
+
+    [Fact]
+    public async Task ParseAndConvertAsync_MultiRunExternalMerge_ProducesIdenticalOutputAndHandlesNestedHeader()
+    {
+        string h1 = "ffffffffffffffffffffffffffffffff" + new string('1', 96);
+        string h2 = "00000000000000000000000000000001" + new string('2', 96);
+        string h3 = "00000000000000000000000000000001" + new string('3', 96);
+        string h4 = "88888888888888888888888888888888" + new string('4', 96);
+        string h5 = "11111111111111111111111111111111" + new string('5', 96);
+        string json = $$"""
+        {
+          "naglowek": {
+            "schemat": { "liczbaTransformacji": 9999 },
+            "dataGenerowaniaDanych": "2026-10-14",
+            "liczbaTransformacji": 5000
+          },
+          "skrotyPodatnikowCzynnych": ["{{h1}}", "{{h2}}", "{{h4}}"],
+          "skrotyPodatnikowZwolnionych": ["{{h3}}", "{{h5}}"],
+          "maski": ["021020YYYYYYYYYYXXXXXXXXXX"]
+        }
+        """;
+
+        string singleRunBin = Path.GetTempFileName();
+        string multiRunBin = Path.GetTempFileName();
+        FlatFileArtifactPaths singleArtifacts = FlatFileArtifactPaths.FromBinaryPath(singleRunBin);
+        FlatFileArtifactPaths multiArtifacts = FlatFileArtifactPaths.FromBinaryPath(multiRunBin);
+        try
+        {
+            using var s1 = new MemoryStream(Encoding.UTF8.GetBytes(json));
+            var singleMeta = await FlatFileStreamParser.ParseAndConvertAsync(s1, singleRunBin, runCapacity: 100, CancellationToken.None);
+
+            using var s2 = new MemoryStream(Encoding.UTF8.GetBytes(json));
+            var multiMeta = await FlatFileStreamParser.ParseAndConvertAsync(s2, multiRunBin, runCapacity: 2, CancellationToken.None);
+
+            Assert.Equal(5, multiMeta.TotalHashesCount);
+            Assert.Equal(singleMeta.BinarySha512, multiMeta.BinarySha512);
+            Assert.Equal(singleMeta.SuffixSha512, multiMeta.SuffixSha512);
+            Assert.Equal(singleMeta.OrderSha512, multiMeta.OrderSha512);
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(multiRunBin)!, Path.GetFileName(multiRunBin) + ".run.*.tmp"));
+
+            using var store = new WhiteListBinaryStore(multiRunBin, multiMeta.Iterations, multiMeta.TotalHashesCount);
+            Assert.True(store.ContainsActiveFullHash(Convert.FromHexString(h2)));
+            Assert.True(store.ContainsFullHash(Convert.FromHexString(h3)));
+            Assert.False(store.ContainsActiveFullHash(Convert.FromHexString(h3)));
+            Assert.False(store.ContainsActiveFullHash(Convert.FromHexString(h5)));
+        }
+        finally
+        {
+            foreach (string path in new[]
+            {
+                singleRunBin, singleArtifacts.SuffixPath, singleArtifacts.OrderPath,
+                multiRunBin, multiArtifacts.SuffixPath, multiArtifacts.OrderPath
+            })
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+    }
 }
