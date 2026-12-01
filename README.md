@@ -191,7 +191,7 @@ Klucz `apiKey` jest wymaganym poświadczeniem dostępu do metod `search` i WL2 s
 
 Wywołania wychodzące do MF korzystają z odrębnych dziennych budżetów `search`, `check` i WL2 status, według daty w strefie `Europe/Warsaw`. Fallback `check` zużywa budżet tylko przy rzeczywistym zapytaniu do MF; lokalne trafienie pliku binarnego i trafienie cache nie zużywają limitu. Domyślne wartości z zapasem to odpowiednio 90/100, 4500/5000 i 45000/50000 wywołań na dzień (konfiguracja/maksimum MF). Są to trzy osobne liczniki: limit `search` nie zmniejsza limitu `check`, więc dotychczasowe sprawdzanie NIP+IBAN zachowuje wyższy budżet. Nie ma wspólnego limitu 90 wywołań.
 
-Jeżeli oficjalne MF zwróci HTTP `429` dla `search` lub `check`, aplikacja zapisuje współdzieloną blokadę tych dwóch kategorii do końca dnia `Europe/Warsaw`. Dzień blokady jest taki sam jak dzień zarezerwowanego limitu; replika ustawia też lokalną blokadę przed maksymalnie trzema próbami zapisu w Table Storage. Jest to bezpiecznik odrębny od liczników liczbowych i uwzględnia możliwość blokady obu metod po wyczerpaniu limitu u dostawcy. Blokada nie obejmuje WL2 status. W środowisku lokalnym `Development` liczniki i blokada są pamięciowe. Poza `Development` aplikacja wymaga `TABLE_STORAGE_URI` przy starcie, a błąd działania współdzielonego licznika blokuje wywołanie MF.
+Jeżeli oficjalne MF zwróci HTTP `429` dla `search` lub `check`, aplikacja zapisuje współdzieloną blokadę tych dwóch kategorii do końca dnia `Europe/Warsaw`. Dzień blokady jest taki sam jak dzień zarezerwowanego limitu; replika ustawia też lokalną blokadę przed maksymalnie trzema próbami zapisu w Table Storage. Jest to bezpiecznik odrębny od liczników liczbowych i uwzględnia możliwość blokady obu metod po wyczerpaniu limitu u dostawcy. Blokada nie obejmuje WL2 status. Gdy `TABLE_STORAGE_URI` nie jest ustawione, liczniki i blokada działają w pamięci pojedynczej instancji. Gdy `TABLE_STORAGE_URI` jest skonfigurowane, błąd działania współdzielonego licznika blokuje wywołanie MF.
 
 Limit czasu `MF_API_REQUEST_TIMEOUT_SECONDS` obejmuje także oczekiwanie na współdzielony licznik, wywołanie MF i odczyt body. W środowisku `Development` nagłówki `X-Forwarded-*` są ignorowane. Poza nim aplikacja przetwarza najwyżej jeden element `X-Forwarded-For`, ale tylko gdy bezpośredni adres proxy należy do jawnie zaufanych `TRUSTED_PROXY_IPS` lub `TRUSTED_PROXY_NETWORKS`. W ACA należy skonfigurować CIDR sieci, z której bezpośrednio łączy się ingress; nie ustawiaj sieci klienta końcowego jako zaufanego proxy.
 
@@ -261,7 +261,7 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 | `MF_API_REQUEST_TIMEOUT_SECONDS` | `15` | Limit czasu rezerwacji budżetu i całego żądania MF, w tym odczytu body; zakres 1–120 sekund. Timeout zwraca `504`. |
 | `MF_API_QUOTA_TABLE_NAME` | `mfapiquota` | Dedykowana tabela Azure Table Storage dla współdzielonego licznika MF. Nazwa: 3–63 znaki, litera na początku, dalej litery/cyfry. |
 | `BLOB_STORAGE_URI` | *(brak)* | URI kontenera Azure Blob Storage z `.bin`, sidecarami `.suffix.bin` / `.order.bin`, metadanymi i logami audytu. |
-| `TABLE_STORAGE_URI` | *(brak)* | URI usługi Azure Table Storage do logów audytowych, wspólnego budżetu MF oraz dziennych limitów kluczy i IP. Wymagane poza `Development`; bez wartości aplikacja nie uruchomi się. |
+| `TABLE_STORAGE_URI` | *(brak)* | Opcjonalne URI usługi Azure Table Storage do logów audytowych, wspólnego budżetu MF oraz dziennych limitów kluczy i IP. Bez wartości limity działają w pamięci procesu (tryb pojedynczej instancji), a audyt nie jest utrwalany w Table Storage. |
 | `AUDIT_TABLE_NAME` | `whitelistAudit` | Nazwa tabeli w Table Storage. |
 | `CLIENT_QUOTAS` | *(brak; wymagane dla nowych metod API i wdrożeń ACA)* | Skonfigurowane klucze i dzienne limity. Format: `klucz1:1000,klucz2:50000` (dozwolone są też `;` i `=`). |
 | `TRUSTED_PROXY_IPS` | *(brak; zaufany jest loopback)* | Lista rozdzielonych przecinkami adresów IP bezpośrednich proxy, których nagłówki `X-Forwarded-*` są akceptowane. Wymagane przez skrypty wdrożenia ACA, jeśli nie ustawiono sieci. |
@@ -271,7 +271,7 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 
 ### 4.1. Klucze klientów i limity dzienne
 
-Wpis w `CLIENT_QUOTAS` przypisuje klucz klienta do dziennego limitu. Trasy `search` i WL2 status akceptują wyłącznie klucz z tej konfiguracji; brak lub nieznany klucz zwraca `401`. Stare trasy `/api/check` zachowują limit 20 zapytań na dobę po IP, jeśli klient nie poda skonfigurowanego klucza. Limity kluczy oraz limit IP dla starego `check` są atomowo zliczane według dnia `Europe/Warsaw` we wspólnej tabeli `MF_API_QUOTA_TABLE_NAME`; klucz jest przechowywany jako skrót. W środowisku `Development` liczniki są pamięciowe. Poza nim brak lub awaria Table odrzuca żądanie odpowiedzią `503`.
+Wpis w `CLIENT_QUOTAS` przypisuje klucz klienta do dziennego limitu. Trasy `search` i WL2 status akceptują wyłącznie klucz z tej konfiguracji; brak lub nieznany klucz zwraca `401`. Stare trasy `/api/check` zachowują limit 20 zapytań na dobę po IP, jeśli klient nie poda skonfigurowanego klucza. Gdy skonfigurowano `TABLE_STORAGE_URI`, limity kluczy oraz limit IP dla starego `check` są atomowo zliczane według dnia `Europe/Warsaw` we wspólnej tabeli `MF_API_QUOTA_TABLE_NAME` (klucz przechowywany jako skrót), a awaria Table odrzuca żądanie odpowiedzią `503`. Bez `TABLE_STORAGE_URI` liczniki działają w pamięci pojedynczej instancji.
 
 ```bash
 CLIENT_API_KEY=$(openssl rand -hex 32)
@@ -543,7 +543,7 @@ Jeśli skonfigurowano `BLOB_STORAGE_URI`, `.bin`, sidecary i `.meta.json` są au
 
 ### 6.2. Instalacja i aktualizacja na Debianie (systemd)
 
-`scripts/deploy-linux.sh` publikuje aplikację bezpośrednio z checkoutu, instaluje ją jako usługę `systemd` i nie wymaga Azure Functions ani Dockera. Skrypt instaluje .NET SDK 10 z repozytorium Microsoft na Debianie 12/13 (`amd64` lub `arm64`), tworzy konto systemowe `bialalista` i publikuje każdą wersję w osobnym katalogu pod `/opt/bialalista/releases/`. W `Production` wymagane są `TABLE_STORAGE_URI` oraz `CLIENT_QUOTAS` z co najmniej jednym kluczem i dodatnim limitem. Ustaw te wartości w `/etc/bialalista/bialalista.env` przed instalacją; skrypt tworzy katalog konfiguracji i przykładowy plik, jeśli ich brakuje, po czym odmawia instalacji do czasu uzupełnienia wymaganych ustawień.
+`scripts/deploy-linux.sh` publikuje aplikację bezpośrednio z checkoutu, instaluje ją jako usługę `systemd` i nie wymaga Azure Functions ani Dockera. Skrypt instaluje .NET SDK 10 z repozytorium Microsoft na Debianie 12/13 (`amd64` lub `arm64`), tworzy konto systemowe `bialalista` i publikuje każdą wersję w osobnym katalogu pod `/opt/bialalista/releases/`. Wymagane jest `CLIENT_QUOTAS` z co najmniej jednym kluczem i dodatnim limitem. Ustaw tę wartość w `/etc/bialalista/bialalista.env` przed instalacją; skrypt tworzy katalog konfiguracji i przykładowy plik, jeśli ich brakuje, po czym odmawia instalacji do czasu uzupełnienia `CLIENT_QUOTAS`.
 
 ```bash
 sudo apt-get update
@@ -552,8 +552,8 @@ git clone https://github.com/tpython/BialaLista.git
 cd BialaLista
 sudo install -d -m 0750 /etc/bialalista
 sudo nano /etc/bialalista/bialalista.env
-# Dodaj TABLE_STORAGE_URI=https://<konto>.table.core.windows.net/
-# oraz CLIENT_QUOTAS=<losowy_klucz>:5000
+# Dodaj CLIENT_QUOTAS=<losowy_klucz>:5000
+# Opcjonalnie dla wielu replik / audytu Azure: TABLE_STORAGE_URI=https://<konto>.table.core.windows.net/
 sudo ./scripts/deploy-linux.sh install
 ```
 
@@ -571,11 +571,23 @@ sudo systemctl status bialalista-api
 sudo journalctl -u bialalista-api -f
 ```
 
-W `/etc/bialalista/bialalista.env` można ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI`, `TABLE_STORAGE_URI` i zaufane IP lub CIDR reverse proxy (`TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_NETWORKS`). Table jest wymagane przy każdym starcie w `Production` i zapewnia wspólne limity MF, kluczy oraz IP oraz trwały audyt tabelaryczny. Blob pozostaje opcjonalny. Poza Azure VM/ACA usługa `DefaultAzureCredential()` wymaga dodatkowo zmiennych Service Principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`).
+W `/etc/bialalista/bialalista.env` można ustawić m.in. `CLIENT_QUOTAS`, `BLOB_STORAGE_URI`, `TABLE_STORAGE_URI` i zaufane IP lub CIDR reverse proxy (`TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_NETWORKS`). Jeśli `TABLE_STORAGE_URI` nie jest ustawione, aplikacja działa w trybie pojedynczej instancji z licznikami w pamięci. Po skonfigurowaniu Azure Table/Blob poza Azure VM/ACA usługa `DefaultAzureCredential()` wymaga dodatkowo zmiennych Service Principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`).
 
-### Budowanie obrazu Docker lokalnie:
+### 6.3. Instalacja w kontenerze LXC na Proxmox VE
+
+Na hoście Proxmox VE (jako `root`) można uruchomić gotowy skrypt [`scripts/proxmox-lxc.sh`](scripts/proxmox-lxc.sh), który tworzy nieuprzywilejowany kontener LXC (Debian 12/13 z `nesting=1`), generuje klucz `CLIENT_QUOTAS`, uruchamia `scripts/deploy-linux.sh install` i dodaje polecenie `bialalista-update` wewnątrz kontenera:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/tpython/BialaLista/main/scripts/proxmox-lxc.sh)"
+```
+
+Skrypt wspiera również tryb nieinteraktywny przez zmienne środowiskowe (np. `NONINTERACTIVE=1 CTID=120 NET_IP=192.168.1.50/24 GATEWAY=192.168.1.1 ./scripts/proxmox-lxc.sh`).
+
+### Budowanie obrazu Docker i wdrożenie na Coolify (Docker Compose):
+W repozytorium znajduje się gotowy plik [`docker-compose.yml`](docker-compose.yml) (przystosowany pod Coolify oraz samodzielny `docker compose`), który używa `Dockerfile`, montuje trwały wolumen `/data` dla plików `.bin` (`TMPDIR=/data`) i uruchamia aplikację w trybie `Production` bez wymogu Azure Table Storage.
+
 ```bash
 docker build -t whitelist-api:latest .
 CLIENT_API_KEY=$(openssl rand -hex 32)
-docker run -p 8080:8080 -e ASPNETCORE_ENVIRONMENT=Development -e CLIENT_QUOTAS="${CLIENT_API_KEY}:1000" whitelist-api:latest
+docker run -p 8080:8080 -e CLIENT_QUOTAS="${CLIENT_API_KEY}:1000" whitelist-api:latest
 ```

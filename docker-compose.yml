@@ -1,0 +1,45 @@
+services:
+  whitelist-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # W Coolify ruch HTTPS kieruje proxy (Traefik/Caddy) na wystawiony port 8080.
+    # Wpisz w Coolify domenę w formacie np. https://bialalista.twojadomena.pl:8080
+    expose:
+      - "8080"
+    # Odkomentuj `ports`, jeśli uruchamiasz poza Coolify bez reverse proxy:
+    # ports:
+    #   - "8080:8080"
+    mem_limit: 1024m
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      TZ: Europe/Warsaw
+      DOTNET_GCHeapHardLimit: "0x20000000"
+      TMPDIR: /data
+
+      # Klucze klientów i dzienne limity (wymagane dla tras /api/search/* i /api2/status/*).
+      # Ustaw w panelu Coolify -> Environment Variables, np.:
+      # CLIENT_QUOTAS=<wygenerowany_losowy_klucz>:5000
+      CLIENT_QUOTAS: ${CLIENT_QUOTAS:-}
+
+      # Adres IP lub sieć CIDR reverse proxy Coolify (Traefik/Caddy), aby działał limit po IP z X-Forwarded-For.
+      # Przykład dla sieci kontenerów Docker/Coolify: TRUSTED_PROXY_NETWORKS=10.0.0.0/8,172.16.0.0/12
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      TRUSTED_PROXY_NETWORKS: ${TRUSTED_PROXY_NETWORKS:-}
+
+      CHECK_INCLUDE_LOCAL_METADATA: ${CHECK_INCLUDE_LOCAL_METADATA:-false}
+
+      # Opcjonalne (do trybu wieloinstancyjnego i trwałego audytu w Azure Storage):
+      TABLE_STORAGE_URI: ${TABLE_STORAGE_URI:-}
+      BLOB_STORAGE_URI: ${BLOB_STORAGE_URI:-}
+      AUDIT_TABLE_NAME: ${AUDIT_TABLE_NAME:-whitelistAudit}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+    volumes:
+      - whitelist_data:/data
+
+volumes:
+  whitelist_data:

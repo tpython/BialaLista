@@ -126,16 +126,14 @@ TMPDIR=/var/lib/bialalista/tmp
 
 # Wymagane do dostępu do nowych tras search i WL2 status; ustaw własne klucze:
 # CLIENT_QUOTAS=<wygenerowany_losowy_klucz>:5000
-# Wymagane w Production: wspólny budżet MF, limity klientów i trwały audyt.
-# Ustaw URI usługi Azure Table Storage przed instalacją.
-# Poza Azure VM/ACA ustaw poświadczenia Service Principal dla DefaultAzureCredential():
+# Opcjonalnie (w trybie wieloinstancyjnym lub z trwałym audytem w Azure):
+# TABLE_STORAGE_URI=
+# BLOB_STORAGE_URI=
+# AUDIT_TABLE_NAME=whitelistAudit
+# Poza Azure VM/ACA przy korzystaniu z Azure Storage ustaw Service Principal:
 # AZURE_TENANT_ID=
 # AZURE_CLIENT_ID=
 # AZURE_CLIENT_SECRET=
-# Opcjonalnie: trwałe kopie snapshotów w Blob Storage.
-# BLOB_STORAGE_URI=
-# TABLE_STORAGE_URI=
-# AUDIT_TABLE_NAME=whitelistAudit
 EOF
   fi
 
@@ -144,16 +142,6 @@ EOF
 }
 
 validate_environment() {
-  if ! awk -F= '
-    $1 ~ /^[[:space:]]*TABLE_STORAGE_URI[[:space:]]*$/ {
-      value = substr($0, index($0, "=") + 1)
-      gsub(/^[[:space:]\"]+|[[:space:]\"]+$/, "", value)
-      if (length(value) > 0) configured = 1
-    }
-    END { exit configured ? 0 : 1 }
-  ' "${ENV_FILE}"; then
-    fail "Ustaw TABLE_STORAGE_URI w ${ENV_FILE}; produkcyjne limity MF i fallback wymagają współdzielonego Azure Table Storage."
-  fi
 
   if ! awk -F= '
     function trim(value) {

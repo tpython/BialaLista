@@ -12,8 +12,9 @@ ENV ASPNETCORE_URLS=http://+:8080
 ENV TZ=Europe/Warsaw
 ENV DOTNET_GCHeapHardLimit=0x20000000
 
-# Instalacja tzdata dla strefy Europe/Warsaw
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+# Instalacja tzdata dla strefy Europe/Warsaw oraz przygotowanie katalogu danych dla wolumenu
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data && chown -R "$APP_UID:$APP_UID" /data
 
 COPY --from=build /app/publish .
 USER $APP_UID
