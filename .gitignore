@@ -49,3 +49,6 @@ whitelist_data/
 ## OS Generated Files
 .DS_Store
 Thumbs.db
+
+## Local Agent / Planning Artifacts
+.superpowers/

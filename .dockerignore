@@ -2,8 +2,12 @@
 **/.gitignore
 **/.vs
 **/.vscode
+**/.superpowers
+**/.env*
 **/bin
 **/obj
+**/TestResults
 **/*.tmp
 **/scratch
+**/docs
 WhiteListApi.Tests/**
