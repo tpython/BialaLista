@@ -197,13 +197,15 @@ Limit czasu `MF_API_REQUEST_TIMEOUT_SECONDS` obejmuje także oczekiwanie na wsp�
 
 API MF 1.6.2 nie udostępnia technicznej trasy wyszukiwania po nazwie podmiotu, więc nie ma jej w proxy.
 
-### 3.4. Sonda diagnostyczna i gotowości (`/healthz`)
+### 3.4. Sondy diagnostyczne i gotowości (`/livez` i `/healthz`)
 
 ```http
+GET /livez
 GET /healthz
 ```
 
-To endpoint diagnostyczny, który zwraca **`200 OK` (Healthy)**, gdy co najmniej jeden snapshot jest załadowany, oraz **`503 Service Unavailable` (Starting)**, gdy lokalny zestaw danych nie jest jeszcze gotowy. Brak lokalnego snapshotu nie wyłącza endpointów API: `check` może wtedy użyć fallbacku MF. Azure Container Apps domyślnie konfiguruje sondy TCP na porcie ingress, gdy nie zdefiniowano własnych sond; dlatego `/healthz` nie jest automatycznie używany jako readiness/liveness probe. Nie skonfiguruj go jako liveness probe, bo jego `503` w trakcie synchronizacji mógłby restartować działającą aplikację. [Dokumentacja sond ACA](https://learn.microsoft.com/en-us/azure/container-apps/health-probes).
+- **`/livez`** — lekka sonda liveness (zwraca **`200 OK`**, gdy serwer HTTP działa, niezależnie od załadowania plików płaskiej listy). Jest używana przez `HEALTHCHECK` w `Dockerfile` i `docker-compose.yml`, dzięki czemu kontener przyjmuje ruch (np. w trybie fallbacku MF) od razu po starcie.
+- **`/healthz`** — sonda diagnostyczna i gotowości lokalnych danych, która zwraca **`200 OK` (Healthy)**, gdy co najmniej jeden snapshot jest załadowany, oraz **`503 Service Unavailable` (Starting)**, gdy lokalny zestaw danych nie jest jeszcze gotowy. Brak lokalnego snapshotu nie wyłącza endpointów API: `check` może wtedy użyć fallbacku MF. Azure Container Apps domyślnie konfiguruje sondy TCP na porcie ingress, gdy nie zdefiniowano własnych sond; dlatego `/healthz` nie jest automatycznie używany jako readiness/liveness probe. Nie skonfiguruj go jako liveness probe, bo jego `503` w trakcie synchronizacji mógłby restartować działającą aplikację. [Dokumentacja sond ACA](https://learn.microsoft.com/en-us/azure/container-apps/health-probes).
 
 Odpowiedź zawiera też `memoryAllocatedMb` (zarządzana sterta .NET), `processWorkingSetMiB` (pamięć robocza procesu) oraz `containerMemoryCurrentMiB` i `containerMemoryLimitMiB` odczytane z cgroup, jeśli system je udostępnia. Dzięki temu da się obserwować zużycie wobec limitu całego kontenera 1 GiB. `auditDroppedEntryCount` oznacza wpisy odrzucone przy pełnej kolejce; `auditFailedStorageEntryCount` obejmuje wpisy bez potwierdzonego zapisu, także po wyczerpaniu ponowień błędnej paczki. Liczniki dotyczą bieżącej repliki i resetują się po jej restarcie.
 

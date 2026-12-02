@@ -117,6 +117,28 @@ public sealed class ClientQuotaMiddlewareTests
         Assert.Equal(0, store.CallCount);
     }
 
+    [Theory]
+    [InlineData("/healthz")]
+    [InlineData("/livez")]
+    public async Task HealthProbeRoutes_SkipClientQuota(string path)
+    {
+        var store = new CountingQuotaStore();
+        int passedRequests = 0;
+        var middleware = new ClientQuotaMiddleware(
+            _ => { passedRequests++; return Task.CompletedTask; },
+            store,
+            new Dictionary<string, int>(StringComparer.Ordinal),
+            TimeProvider.System,
+            NullLogger<ClientQuotaMiddleware>.Instance);
+        var context = CreateContext("127.0.0.1", withEndpoint: true);
+        context.Request.Path = path;
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(1, passedRequests);
+        Assert.Equal(0, store.CallCount);
+    }
+
     private static DefaultHttpContext CreateContext(string remoteIp, bool withEndpoint = false)
     {
         var context = new DefaultHttpContext();

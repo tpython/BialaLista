@@ -18,7 +18,7 @@ public sealed class ClientQuotaMiddleware(
 
     public async Task InvokeAsync(HttpContext context)
     {
-        if (context.Request.Path.StartsWithSegments("/healthz"))
+        if (HealthProbePaths.IsProbePath(context.Request.Path))
         {
             await next(context);
             return;

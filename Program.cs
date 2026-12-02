@@ -101,9 +101,9 @@ builder.Services.AddRateLimiter(options =>
 
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
-        // Sonda /healthz nigdy nie zużywa limitu współbieżności.
-        if (httpContext.Request.Path.StartsWithSegments("/healthz"))
-            return RateLimitPartition.GetNoLimiter("healthz");
+        // Sondy /healthz i /livez nigdy nie zużywają limitu współbieżności.
+        if (HealthProbePaths.IsProbePath(httpContext.Request.Path))
+            return RateLimitPartition.GetNoLimiter("health");
 
         string path = httpContext.Request.Path.Value ?? string.Empty;
         bool isProxyUpstreamRoute = path.Contains("/api/search/", StringComparison.OrdinalIgnoreCase)
@@ -143,6 +143,13 @@ app.UseMiddleware<ClientQuotaMiddleware>();
 
 // Strefa czasowa dla Polski
 TimeZoneInfo polandTz = TimeZoneInfo.TryFindSystemTimeZoneById("Europe/Warsaw", out var tz) ? tz : TimeZoneInfo.Local;
+
+// Sonda liveness dla Dockera / reverse proxy; zwraca 200 OK dopóki serwer HTTP działa (nawet bez załadowanych plików płaskiej listy).
+app.MapGet("/livez", () => Results.Ok(new
+{
+    status = "Alive",
+    machineTime = DateTime.UtcNow.ToString("o")
+})).DisableRateLimiting();
 
 // Endpoint diagnostyczny /healthz; ingress probes ACA są domyślnie TCP, chyba że skonfigurowano własne.
 app.MapGet("/healthz", (MultiDayWhiteListManager manager, AuditLogChannelService auditLog) =>
