@@ -267,6 +267,7 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 | `MF_API_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/` | Bazowy adres hosta oficjalnego API MF dla check fallback i proxy pozostałych metod (bez końcowego `/api`). |
 | `MF_FLAT_FILE_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/plikplaski/` | Bazowy adres pobierania codziennych archiwów `.7z` pliku płaskiego MF. |
 | `CHECK_INCLUDE_LOCAL_METADATA` | `true` | Jeśli `true` (domyślnie), lokalna odpowiedź `check` zwraca także `requestDateTime` i lokalny `requestId` (`L...`). Ustaw `false`, aby je pominąć. |
+| `CONSOLE_REQUEST_LOGGING` | `false` | Jeśli `true`, loguje żądania HTTP na `stdout` (np. Coolify Runtime Logs) ze statusem, czasem i IP klienta, pomijając `/livez` i `/healthz` oraz maskując `apiKey` w `/k/{apiKey}` i `?apiKey=`. |
 | `MF_API_SEARCH_DAILY_REQUEST_LIMIT` | `90` | Dzienny limit metod `search`; zakres 1–100. |
 | `MF_API_CHECK_DAILY_REQUEST_LIMIT` | `4500` | Dzienny limit fallbacku `check`; zakres 1–5000. |
 | `MF_API_WL2_DAILY_REQUEST_LIMIT` | `45000` | Dzienny limit WL2 status; zakres 1–50000. |

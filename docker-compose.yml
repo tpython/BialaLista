@@ -36,6 +36,8 @@ services:
       TRUSTED_PROXY_NETWORKS: ${TRUSTED_PROXY_NETWORKS:-}
 
       CHECK_INCLUDE_LOCAL_METADATA: ${CHECK_INCLUDE_LOCAL_METADATA:-true}
+      # Logowanie zapytań HTTP na stdout (Coolify Runtime Logs) z maskowaniem apiKey i pominięciem /livez oraz /healthz:
+      CONSOLE_REQUEST_LOGGING: ${CONSOLE_REQUEST_LOGGING:-false}
 
       # Opcjonalne (do trybu wieloinstancyjnego i trwałego audytu w Azure Storage):
       TABLE_STORAGE_URI: ${TABLE_STORAGE_URI:-}

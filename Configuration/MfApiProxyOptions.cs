@@ -16,6 +16,7 @@ public sealed class MfApiProxyOptions
     public int RequestTimeoutSeconds { get; init; } = 15;
     public string QuotaTableName { get; init; } = "mfapiquota";
     public bool IncludeLocalCheckMetadata { get; init; } = true;
+    public bool ConsoleRequestLogging { get; init; }
     public TimeSpan RequestTimeout => TimeSpan.FromSeconds(RequestTimeoutSeconds);
 
     public static MfApiProxyOptions Load(IConfiguration configuration)
@@ -45,6 +46,10 @@ public sealed class MfApiProxyOptions
             configuration["CHECK_INCLUDE_LOCAL_METADATA"],
             "CHECK_INCLUDE_LOCAL_METADATA",
             defaultValue: true);
+        bool consoleRequestLogging = ParseBool(
+            configuration["CONSOLE_REQUEST_LOGGING"],
+            "CONSOLE_REQUEST_LOGGING",
+            defaultValue: false);
 
         return new MfApiProxyOptions
         {
@@ -55,7 +60,8 @@ public sealed class MfApiProxyOptions
             Wl2DailyRequestLimit = wl2DailyLimit,
             RequestTimeoutSeconds = timeoutSeconds,
             QuotaTableName = tableName,
-            IncludeLocalCheckMetadata = includeLocalCheckMetadata
+            IncludeLocalCheckMetadata = includeLocalCheckMetadata,
+            ConsoleRequestLogging = consoleRequestLogging
         };
     }
 

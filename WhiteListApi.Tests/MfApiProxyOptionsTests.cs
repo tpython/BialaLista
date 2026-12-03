@@ -21,6 +21,7 @@ public sealed class MfApiProxyOptionsTests
         Assert.Equal(15, options.RequestTimeoutSeconds);
         Assert.Equal("mfapiquota", options.QuotaTableName);
         Assert.True(options.IncludeLocalCheckMetadata);
+        Assert.False(options.ConsoleRequestLogging);
     }
 
     [Theory]
@@ -44,7 +45,8 @@ public sealed class MfApiProxyOptionsTests
             {
                 ["MF_API_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl",
                 ["MF_FLAT_FILE_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl/plikplaski",
-                ["CHECK_INCLUDE_LOCAL_METADATA"] = "false"
+                ["CHECK_INCLUDE_LOCAL_METADATA"] = "false",
+                ["CONSOLE_REQUEST_LOGGING"] = "true"
             })
             .Build();
 
@@ -53,6 +55,20 @@ public sealed class MfApiProxyOptionsTests
         Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/", options.ApiBaseUrl);
         Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/plikplaski/", options.FlatFileBaseUrl);
         Assert.False(options.IncludeLocalCheckMetadata);
+        Assert.True(options.ConsoleRequestLogging);
+    }
+
+    [Fact]
+    public void LoadRejectsInvalidConsoleRequestLoggingValue()
+    {
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CONSOLE_REQUEST_LOGGING"] = "yes"
+            })
+            .Build();
+
+        Assert.Throws<InvalidOperationException>(() => MfApiProxyOptions.Load(configuration));
     }
 
     [Fact]

@@ -137,6 +137,8 @@ if (string.IsNullOrWhiteSpace(tableServiceUri) && !app.Environment.IsDevelopment
 
 if (!app.Environment.IsDevelopment())
     app.UseForwardedHeaders();
+if (mfApiProxyOptions.ConsoleRequestLogging)
+    app.UseMiddleware<RequestLoggingMiddleware>();
 app.UseRouting();
 app.UseRateLimiter();
 app.UseMiddleware<ClientQuotaMiddleware>();
