@@ -459,5 +459,6 @@ if ([string]::IsNullOrWhiteSpace($fqdn)) {
 
 Write-Host "`nWdrozenie zasobow zakonczone. Endpoint: https://$fqdn" -ForegroundColor Green
 Write-Host "Sprawdzenie: Invoke-RestMethod -Uri https://$fqdn/healthz"
-Write-Host "Przyklad API: https://$fqdn/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$((Get-Date).ToString('yyyy-MM-dd'))"
+Write-Host "Przyklad API (check): https://$fqdn/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$((Get-Date).ToString('yyyy-MM-dd'))"
+Write-Host "Przyklad API (search): https://$fqdn/k/<TWOJ_KLUCZ>/api/search/nip/5260250995?date=$((Get-Date).ToString('yyyy-MM-dd'))"
 Write-Host 'Uwaga: RBAC moze wymagac czasu na propagacje. Sprawdz healthz i logi kontenera.' -ForegroundColor Yellow

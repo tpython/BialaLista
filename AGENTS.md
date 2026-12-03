@@ -1,7 +1,10 @@
 # AGENTS.md - Wytyczne architektoniczne dla Coding Agenta
 
 ## 1. Cel projektu
-Wysokowydajne API w .NET 10 (ASP.NET Core Minimal API) kompatybilne 1:1 z endpointami `check` Białej Listy Podatników VAT Ministerstwa Finansów (`/api/check/nip/{nip}/bank-account/{konto}` oraz `/api/check/regon/{regon}/bank-account/{konto}`).
+Wysokowydajne API w .NET 10 (ASP.NET Core Minimal API) kompatybilne z oficjalnym API Wykazu Podatników VAT Ministerstwa Finansów (MF):
+- metody `check` (`/api/check/nip/{nip}/bank-account/{bankAccount}` oraz `/api/check/regon/{regon}/bank-account/{bankAccount}`): lokalne sprawdzanie NIP na podstawie pliku płaskiego MF z automatycznym fallbackiem do MF (REGON, brak snapshotu, daty > 3 dni),
+- metody `search` (`/api/search/bank-account/{bankAccount}`, `/api/search/bank-accounts/{bankAccounts}`, `/api/search/nip/{nip}`, `/api/search/nips/{nips}`, `/api/search/regon/{regon}`, `/api/search/regons/{regons}`): przezroczyste proxy strumieniowe do API MF,
+- metoda statusu VAT WL2 (`/api2/status/nip/{nip}`): przezroczyste proxy strumieniowe do API MF.
 Projekt jest zoptymalizowany pod kątem hostingu w **Azure Container Apps** (plan Consumption: `0.5 vCPU`, `1.0 GiB RAM`, skalowanie `0..2`).
 
 ## 2. Niezmienniki architektoniczne (NIE ŁAMAĆ!)
@@ -17,13 +20,14 @@ Projekt jest zoptymalizowany pod kątem hostingu w **Azure Container Apps** (pla
    - `ServerGarbageCollection` musi pozostać ustawione na `false` (Workstation GC).
    - Parsowanie pliku JSON z archiwum `.7z` (większego niż 1 GB po rozpakowaniu) odbywa się wyłącznie strumieniowo przez `Utf8JsonReader` na buforze 64 KB z `ArrayPool<byte>.Shared`.
 4. **Brak nagłówków HTTP od klientów:**
-   - Klienci (systemy ERP/FK) nie mogą wysyłać własnych nagłówków HTTP (np. `X-Api-Key`).
-   - Identyfikacja klucza klienta dla Rate Limitera odbywa się przez prefiks w ścieżce URL (`/k/{apiKey}/api/check/...`), parametr query (`?apiKey=...`) lub fallback na adres IP.
-5. **Niezawodność i Fallback do API MF:**
+   - Klienci (systemy ERP/FK) nie mogą wysyłać własnych nagłówków HTTP (np. `X-Api-Key`), a proxy MF (`MfApiProxyService`) nie przekazuje nagłówka `X-Api-Key` ani parametru `apiKey` dalej do MF.
+   - Identyfikacja klucza klienta dla Rate Limitera odbywa się przez prefiks w ścieżce URL (`/k/{apiKey}/api/check/...`, `/k/{apiKey}/api/search/...`, `/k/{apiKey}/api2/status/...`) lub parametr query (`?apiKey=...`). Dla tras `check` brak skonfigurowanego klucza powoduje fallback na limit po IP (20/dobę), natomiast trasy `search` i `api2/status` (`ClientApiKeyRequiredMetadata`) wymagają skonfigurowanego klucza z `CLIENT_QUOTAS` (inaczej `401 API-KEY-REQUIRED`).
+5. **Niezawodność, Fallback i Budżety API MF:**
    - Utrzymujemy retencję lokalnego indeksu `.bin`, sidecarów `.suffix.bin` / `.order.bin` oraz metadanych dla **3 dni** (dzisiaj, wczoraj, przedwczoraj wg strefy `Europe/Warsaw`).
-   - Jeśli klient pyta o datę starszą niż 3 dni, albo plik na bieżący dzień jest właśnie pobierany/przetwarzany w tle, API MUSI automatycznie odpytać oficjalny endpoint MF i zbuforować odpowiedź w `IMemoryCache`.
+   - Jeśli klient pyta w `check` o REGON (brak w pliku płaskim MF), o datę starszą niż 3 dni albo plik na bieżący dzień jest niedostępny, API automatycznie odpytuje oficjalny endpoint `check` MF i buforuje odpowiedź w `IMemoryCache`.
+   - Zapytania wychodzące do MF (`search`, fallback `check`, `api2/status`) korzystają z osobnych dziennych budżetów (`IMfApiRequestBudget`) wg strefy `Europe/Warsaw` oraz współdzielonej blokady `search`/`check` po odpowiedzi HTTP `429` z MF.
 
 ## 3. Standardy kodowania
 - Język: C# 13 / .NET 10, Minimal API.
 - Wszelkie operacje I/O (Blob Storage, Table Storage, HTTP) muszą być asynchroniczne i przyjmować `CancellationToken`.
-- Logowanie audytowe (`requestId`) zapisuj przez `Channel<AuditLogEntry>` i asynchroniczne I/O w usłudze tła; ścieżka HTTP używa nieblokującego `TryWrite`, a odrzucenia przy pełnej kolejce zwiększają licznik diagnostyczny.
+- Logowanie audytowe (`requestId`) zapisuj przez `Channel<AuditLogEntry>` (`IAuditLogSink.TryEnqueue`) i asynchroniczne I/O w usłudze tła; ścieżka HTTP używa nieblokującego `TryWrite`, a odrzucenia przy pełnej kolejce zwiększają licznik diagnostyczny.

@@ -67,8 +67,11 @@ public class MultiDayWhiteListManagerTests
             string assigned = val.result.accountAssigned;
             Assert.Equal("TAK", assigned);
             JsonElement localJson = JsonSerializer.SerializeToElement(okResult.Value);
-            Assert.False(localJson.GetProperty("result").TryGetProperty("requestId", out _));
-            Assert.False(localJson.GetProperty("result").TryGetProperty("requestDateTime", out _));
+            string requestId = localJson.GetProperty("result").GetProperty("requestId").GetString()!;
+            string requestDateTime = localJson.GetProperty("result").GetProperty("requestDateTime").GetString()!;
+            Assert.StartsWith("L", requestId, StringComparison.Ordinal);
+            Assert.True(requestId.Length <= 18);
+            Assert.Equal(19, requestDateTime.Length);
             Assert.Equal(0, budget.CallCount);
         }
         finally
@@ -328,8 +331,10 @@ public class MultiDayWhiteListManagerTests
         Assert.Equal(0, fakeHandler.CallCount);
     }
 
-    [Fact]
-    public async Task CheckAccountAsync_IncludesSyntheticMetadata_WhenOptionEnabled()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CheckAccountAsync_ControlsSyntheticMetadata_BasedOnOption(bool includeLocalMetadata)
     {
         string dateIso = "2026-10-14";
         string rawDate = "20261014";
@@ -355,7 +360,7 @@ public class MultiDayWhiteListManagerTests
 
             var cache = new MemoryCache(new MemoryCacheOptions());
             var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
-            var options = new WhiteListApi.Configuration.MfApiProxyOptions { IncludeLocalCheckMetadata = true };
+            var options = new WhiteListApi.Configuration.MfApiProxyOptions { IncludeLocalCheckMetadata = includeLocalMetadata };
             using var manager = new MultiDayWhiteListManager(
                 new DummyHttpClientFactory(),
                 cache,
@@ -369,12 +374,23 @@ public class MultiDayWhiteListManagerTests
             var result = await manager.CheckAccountAsync(nip, account, dateIso, "nip", CancellationToken.None);
             var okResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
             JsonElement json = JsonSerializer.SerializeToElement(okResult.Value);
-            string requestId = json.GetProperty("result").GetProperty("requestId").GetString()!;
-            string requestDateTime = json.GetProperty("result").GetProperty("requestDateTime").GetString()!;
+            JsonElement resultJson = json.GetProperty("result");
+            Assert.Equal("TAK", resultJson.GetProperty("accountAssigned").GetString());
 
-            Assert.StartsWith("L", requestId, StringComparison.Ordinal);
-            Assert.True(requestId.Length <= 18);
-            Assert.Equal(19, requestDateTime.Length);
+            if (includeLocalMetadata)
+            {
+                string requestId = resultJson.GetProperty("requestId").GetString()!;
+                string requestDateTime = resultJson.GetProperty("requestDateTime").GetString()!;
+
+                Assert.StartsWith("L", requestId, StringComparison.Ordinal);
+                Assert.True(requestId.Length <= 18);
+                Assert.Equal(19, requestDateTime.Length);
+            }
+            else
+            {
+                Assert.False(resultJson.TryGetProperty("requestId", out _));
+                Assert.False(resultJson.TryGetProperty("requestDateTime", out _));
+            }
         }
         finally
         {

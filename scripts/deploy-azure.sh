@@ -390,5 +390,6 @@ fi
 
 echo "Wdrożenie zasobów zakończone. Endpoint: https://${FQDN}"
 echo "Sprawdzenie: curl -i https://${FQDN}/healthz"
-echo "Przykład API: https://${FQDN}/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$(date +%F)"
+echo "Przykład API (check): https://${FQDN}/k/<TWOJ_KLUCZ>/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$(date +%F)"
+echo "Przykład API (search): https://${FQDN}/k/<TWOJ_KLUCZ>/api/search/nip/5260250995?date=$(date +%F)"
 echo "Uwaga: RBAC może wymagać czasu na propagację. Sprawdź healthz i logi kontenera."

@@ -20,7 +20,7 @@ public sealed class MfApiProxyOptionsTests
         Assert.Equal(45_000, options.Wl2DailyRequestLimit);
         Assert.Equal(15, options.RequestTimeoutSeconds);
         Assert.Equal("mfapiquota", options.QuotaTableName);
-        Assert.False(options.IncludeLocalCheckMetadata);
+        Assert.True(options.IncludeLocalCheckMetadata);
     }
 
     [Theory]
@@ -44,7 +44,7 @@ public sealed class MfApiProxyOptionsTests
             {
                 ["MF_API_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl",
                 ["MF_FLAT_FILE_BASE_URL"] = "https://wykazpodatnikowvat.mf.gov.pl/plikplaski",
-                ["CHECK_INCLUDE_LOCAL_METADATA"] = "true"
+                ["CHECK_INCLUDE_LOCAL_METADATA"] = "false"
             })
             .Build();
 
@@ -52,7 +52,7 @@ public sealed class MfApiProxyOptionsTests
 
         Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/", options.ApiBaseUrl);
         Assert.Equal("https://wykazpodatnikowvat.mf.gov.pl/plikplaski/", options.FlatFileBaseUrl);
-        Assert.True(options.IncludeLocalCheckMetadata);
+        Assert.False(options.IncludeLocalCheckMetadata);
     }
 
     [Fact]

@@ -1,6 +1,6 @@
 # Biała Lista Podatników VAT API (.NET 10 / Azure Container Apps)
 
-Wysokowydajny, zoptymalizowany pod kątem minimalnego zużycia pamięci i CPU mikroserwis w **.NET 10 (ASP.NET Core Minimal API)**, kompatybilny 1:1 z oficjalnymi endpointami weryfikacji rachunków bankowych (**metoda `check`**) Wykazu Podatników VAT Ministerstwa Finansów (MF).
+Wysokowydajny, zoptymalizowany pod kątem minimalnego zużycia pamięci i CPU mikroserwis w **.NET 10 (ASP.NET Core Minimal API)**, kompatybilny z oficjalnym API Wykazu Podatników VAT Ministerstwa Finansów (MF): lokalną weryfikacją rachunków bankowych (**metody `check`** z automatycznym fallbackiem do MF) oraz strumieniowym proxy dla metod **`search`** i statusu VAT (**`api2/status`**).
 
 Projekt został zaprojektowany z myślą o hostingu w środowisku bezserwerowym **Azure Container Apps** (plan Consumption: `0.5 vCPU`, `1.0 GiB RAM`, autoskalowanie `0..2`) oraz bezpośredniej integracji z systemami księgowo-finansowymi i ERP (np. Comarch, SAP, Enova365, Symfonia).
 
@@ -15,13 +15,13 @@ Projekt został zaprojektowany z myślą o hostingu w środowisku bezserwerowym 
 * **Wyszukiwanie masek rachunków wirtualnych:**
   Maski rachunków wirtualnych są grupowane po 4-cyfrowym kodzie rozliczeniowym banku w `FrozenDictionary<uint, string[]>`. Sprawdzane są wyłącznie maski przypisane do danego banku, eliminując zbędne hashowanie.
 * **Strumieniowe przetwarzanie pliku płaskiego:**
-  Archiwa `.7z` z serwerów MF są rozpakowywane w locie (`SharpCompress 0.48.0`) i parsowane strumieniowo przez `Utf8JsonReader` na buforze 64 KB z `ArrayPool<byte>.Shared`.
-* **Retencja 3 dni i Fallback do API MF:**
-  Aplikacja utrzymuje indeks, sidecary i metadane dla 3 ostatnich dni wg strefy `Europe/Warsaw`. Dla starszej daty albo niezaładowanego snapshotu `check` odpytuje oficjalne API MF i buforuje odpowiedź na 6 godzin. Odpowiedź fallbacku `check` jest ograniczona do 1 MiB; cache ma limit około 32 MiB. Trasy proxy `search` i WL2 przekazują odpowiedź strumieniowo bez limitu bufora 1 MiB.
-* **Klucz dla nowych metod API:**
-  Trasy `search` i WL2 status wymagają klucza skonfigurowanego w `CLIENT_QUOTAS`, przekazanego w ścieżce (`/k/{apiKey}/...`) albo query (`?apiKey=...`). Dotychczasowe `/api/check` zachowuje limit IP i może działać bez klucza. Aplikacja ufa `X-Forwarded-For` tylko dla proxy/CIDR jawnie skonfigurowanych przez `TRUSTED_PROXY_IPS` lub `TRUSTED_PROXY_NETWORKS`.
+  Archiwa `.7z` z serwerów MF są rozpakowywane w locie (`SharpCompress 0.50.12`) i parsowane strumieniowo przez `Utf8JsonReader` na buforze 64 KB z `ArrayPool<byte>.Shared`.
+* **Retencja 3 dni, Fallback i Proxy API MF:**
+  Aplikacja utrzymuje indeks, sidecary i metadane dla 3 ostatnich dni wg strefy `Europe/Warsaw`. Dla starszej daty, niezaładowanego snapshotu albo weryfikacji po REGON `check` odpytuje oficjalne API MF i buforuje odpowiedź na 6 godzin. Odpowiedź fallbacku `check` jest ograniczona do 1 MiB; cache ma limit około 32 MiB. Trasy proxy `search` (wszystkie 6 wariantów MF) i `api2/status` przekazują odpowiedź strumieniowo bezpośrednio z MF bez limitu bufora 1 MiB.
+* **Klucz klienta i limity:**
+  Trasy `search` i WL2 `api2/status` wymagają klucza skonfigurowanego w `CLIENT_QUOTAS`, przekazanego w ścieżce (`/k/{apiKey}/...`) albo query (`?apiKey=...`). Dotychczasowe trasy `/api/check` również obsługują `/k/{apiKey}/...` i `?apiKey=...`, a bez klucza zachowują limit IP (20/dobę). Aplikacja ufa `X-Forwarded-For` tylko dla proxy/CIDR jawnie skonfigurowanych przez `TRUSTED_PROXY_IPS` lub `TRUSTED_PROXY_NETWORKS`.
 * **Asynchroniczny audyt należytej staranności:**
-  Weryfikacje trafiają do ograniczonego `Channel<AuditLogEntry>` i są zapisywane w tle do skonfigurowanego **Azure Table Storage** oraz opcjonalnego **Azure Blob Storage** (`.jsonl`). Zapis do kanału nie czeka na miejsce: przy pełnej kolejce wpis jest odrzucany, a licznik `auditDroppedEntryCount` pokazuje liczbę odrzuceń. Przy błędach Storage paczka jest ponawiana z rosnącą przerwą. Fallback `check` zachowuje osobno identyfikator MF. Kolejka jest pamięciowa: nagłe zakończenie procesu może utracić niewysłane wpisy, a opróżnianie przy zamknięciu ma limit 15 sekund.
+  Weryfikacje i wywołania proxy trafiają do ograniczonego `Channel<AuditLogEntry>` i są zapisywane w tle do skonfigurowanego **Azure Table Storage** oraz opcjonalnego **Azure Blob Storage** (`.jsonl`). Zapis do kanału nie czeka na miejsce: przy pełnej kolejce wpis jest odrzucany, a licznik `auditDroppedEntryCount` pokazuje liczbę odrzuceń. Przy błędach Storage paczka jest ponawiana z rosnącą przerwą. Fallback `check` zachowuje osobno identyfikator MF, a proxy `search` / WL2 rejestruje nazwę operacji i status HTTP. Kolejka jest pamięciowa: nagłe zakończenie procesu może utracić niewysłane wpisy, a opróżnianie przy zamknięciu ma limit 15 sekund.
 
 ---
 
@@ -29,13 +29,13 @@ Projekt został zaprojektowany z myślą o hostingu w środowisku bezserwerowym 
 
 ```mermaid
 flowchart TD
-    Client["System ERP / Klient HTTP"] -->|"GET /k/{apiKey}/api/check/..."| Ingress["Azure Container Apps Ingress (Envoy)"]
+    Client["System ERP / Klient HTTP"] -->|"GET /k/{apiKey}/api/check|search/... lub /api2/status/..."| Ingress["Azure Container Apps Ingress (Envoy)"]
     Ingress -->|"X-Forwarded-For tylko z zaufanego proxy"| Kestrel["ASP.NET Core Kestrel (0.5 vCPU)"]
 
     subgraph Pipeline ["Pipeline Obsługi Zapytania"]
-        Kestrel --> Limiter["Rate Limiter (Concurrency max 16 + Dzienny limit per klucz)"]
-        Limiter --> PreFlight["Walidacja wstępna (Suma kontrolna NIP, REGON, NRB Modulo 97)"]
-        PreFlight --> Manager{"MultiDayWhiteListManager (Data w retencji 3 dni?)"}
+        Kestrel --> Limiter["Concurrency Limiter (check: 32, search/api2: 8) + ClientQuotaMiddleware"]
+        Limiter -->|"Trasy /api/check/..."| PreFlight["Walidacja wstępna (NIP, REGON, NRB Modulo 97, data)"]
+        PreFlight --> Manager{"MultiDayWhiteListManager (NIP i data w retencji 3 dni?)"}
 
         Manager -->|Tak: Lokalny plik binarny| Hasher["WhiteListHasher (5000 iteracji SHA-512 na stosie, 0 alokacji)"]
         Hasher --> BinSearch["Prefiks UInt128 (MemoryMappedFile + BinarySearch)"]
@@ -45,19 +45,23 @@ flowchart TD
         ExactMatch -->|Brak trafienia| MaskMatch["VirtualAccountMaskMatcher (Maski banku w FrozenDictionary)"]
         MaskMatch --> ResultFinal["Wynik: TAK lub NIE"]
 
-        Manager -->|Nie: Brak pliku lub data > 3 dni| Cache{"IMemoryCache"}
+        Manager -->|Nie: Brak pliku, REGON lub data > 3 dni| Cache{"IMemoryCache"}
         Cache -->|Hit| CachedResp["Odpowiedź z Cache"]
-        Cache -->|Miss| MfFallback["Oficjalne API MF (https://wykazpodatnikowvat.mf.gov.pl)"]
+        Cache -->|Miss| MfFallback["Oficjalne API MF (check + budżet 4500/5000)"]
         MfFallback --> CacheStore["Zapisz w IMemoryCache (TTL 6h)"]
+
+        Limiter -->|"Trasy /api/search/... i /api2/status/..."| ProxyService["MfApiProxyService + MfApiRequestBudget (search: 90/100, WL2: 45000/50000)"]
+        ProxyService --> MfProxyUpstream["Strumieniowe proxy do https://wykazpodatnikowvat.mf.gov.pl"]
     end
 
     ResultFound --> Audit["AuditLogChannelService (Channel<AuditLogEntry>)"]
     ResultFinal --> Audit
     CachedResp --> Audit
     CacheStore --> Audit
+    MfProxyUpstream --> Audit
 
     subgraph Storage ["Asynchroniczny Zapis Audytu (BackgroundService)"]
-        Audit -->|Paczki JSONL| AzureBlob["Azure Blob Storage (audit/RRRRMMDD/GUID.jsonl)"]
+        Audit -->|Paczki JSONL| AzureBlob["Azure Blob Storage (audit/RRRRMMDD/SHA256.jsonl)"]
         Audit -->|Transakcje wsadowe max 100| AzureTable["Azure Table Storage (whitelistAudit)"]
     end
 
@@ -74,7 +78,7 @@ flowchart TD
 
 ## 3. Specyfikacja API
 
-### 3.1. Weryfikacja po numerze NIP
+### 3.1. Weryfikacja po numerze NIP (`check`)
 
 ```http
 GET /api/check/nip/{nip}/bank-account/{bankAccount}?date=YYYY-MM-DD
@@ -120,7 +124,7 @@ curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/0210201
 ```
 
 * `accountAssigned`: `"TAK"` (rachunek figuruje na Białej Liście) lub `"NIE"` (brak powiązania).
-* `requestId` i `requestDateTime` pochodzą z MF. Lokalny snapshot ich nie zwraca, ponieważ nie wykonuje zapytania do MF. Trafienie cache zachowuje oryginalne wartości otrzymane wcześniej z MF; identyfikator wpisu audytowego pozostaje wewnętrzny.
+* `requestId` i `requestDateTime`: w odpowiedzi z fallbacku MF lub cache pochodzą bezpośrednio z MF. Dla lokalnego snapshotu są one domyślnie generowane lokalnie (`CHECK_INCLUDE_LOCAL_METADATA=true`: lokalny czas `requestDateTime` oraz lokalny `requestId` z prefiksem `L...`). Po ustawieniu `CHECK_INCLUDE_LOCAL_METADATA=false` lokalny snapshot pomija oba pola; identyfikator wpisu audytowego pozostaje wewnętrzny.
 
 Gdy `fallbackToNipOnly=true` i odpowiedź pochodzi z lokalnego snapshotu, wynik zawiera dodatkowe pole `lookupMatch`:
 
@@ -135,11 +139,11 @@ Gdy `fallbackToNipOnly=true` i odpowiedź pochodzi z lokalnego snapshotu, wynik 
 
 `lookupMatch` przyjmuje wartości `ACCOUNT` (podany rachunek lub jego maska), `NIP_ONLY` (NIP występuje w pliku bez rachunku) albo `NONE` (brak trafienia). Trafienie `NIP_ONLY` nie potwierdza przypisania podanego rachunku, więc `accountAssigned` pozostaje `NIE`. Jeśli lokalny snapshot nie jest dostępny, działa dotychczasowy fallback do MF i jego odpowiedź nie zawiera `lookupMatch`.
 
-W audycie `check` lokalny snapshot i odpowiedź cache mają własne identyfikatory wpisów audytowych. Klient otrzymuje `requestId` tylko wtedy, gdy jest to identyfikator MF.
+W audycie `check` lokalny snapshot i odpowiedź cache mają własne identyfikatory wpisów audytowych. Klient otrzymuje identyfikator MF w polu `requestId` przy odpowiedzi z MF lub cache, natomiast przy lokalnym snapshocie otrzymuje domyślnie lokalny identyfikator `L...` (chyba że wyłączono to przez `CHECK_INCLUDE_LOCAL_METADATA=false`).
 
 ---
 
-### 3.2. Weryfikacja po numerze REGON
+### 3.2. Weryfikacja po numerze REGON (`check`)
 
 ```http
 GET /api/check/regon/{regon}/bank-account/{bankAccount}?date=YYYY-MM-DD
@@ -149,6 +153,8 @@ GET /k/{apiKey}/api/check/regon/{regon}/bank-account/{bankAccount}?date=YYYY-MM-
 * **Parametry ścieżki:**
   - `regon` – 9- lub 14-cyfrowy numer REGON podmiotu (walidowany wagami kontrolnymi).
   - Pozostałe parametry i format odpowiedzi identyczne jak dla NIP.
+* **Uwaga dotycząca źródła danych:**
+  - Plik płaski MF zawiera wyłącznie skróty dla numerów NIP, dlatego weryfikacja `check` po numerze **REGON** zawsze korzysta z fallbacku do oficjalnego API MF (z buforowaniem odpowiedzi przez 6 godzin w `IMemoryCache` oraz budżetem `check`).
 
 #### Przykład żądania:
 ```bash
@@ -157,9 +163,9 @@ curl -X GET "http://localhost:8080/api/check/regon/012100784/bank-account/021020
 
 ---
 
-### 3.3. Wyszukiwanie i status VAT przez API MF
+### 3.3. Wyszukiwanie (`search`) i status VAT (`api2/status`) przez API MF
 
-Poniższe trasy przekazują żądanie bezpośrednio do oficjalnego API MF. Wszystkie metody `search` wymagają daty; metoda statusu przyjmuje ją opcjonalnie. Każda trasa wymaga klucza z `CLIENT_QUOTAS` albo sekcji `ClientQuotas`; brak lub nieznany klucz kończy się HTTP `401`. Klucz można przekazać w prefiksie `/k/{apiKey}/` albo w query `?apiKey=...`. Błędne identyfikatory i daty są walidowane przez MF, dzięki czemu proxy zachowuje błędy dla poszczególnych pozycji listy.
+Poniższe trasy przekazują żądanie bezpośrednio do oficjalnego API MF (plik płaski MF zawiera jednokierunkowe skróty SHA-512 dla metody `check` i nie pozwala na odtworzenie pełnych danych podmiotu dla `search`). Wszystkie 6 oficjalnych metod `search` wymaga daty; metoda statusu WL2 przyjmuje ją opcjonalnie. Każda trasa wymaga klucza z `CLIENT_QUOTAS` albo sekcji `ClientQuotas`; brak lub nieznany klucz kończy się HTTP `401`. Klucz można przekazać w prefiksie `/k/{apiKey}/` albo w query `?apiKey=...`. Błędne identyfikatory i daty są walidowane przez MF, dzięki czemu proxy zachowuje błędy dla poszczególnych pozycji listy.
 
 | Metoda | Trasa | Parametry |
 | :--- | :--- | :--- |
@@ -205,7 +211,7 @@ GET /healthz
 ```
 
 - **`/livez`** — lekka sonda liveness (zwraca **`200 OK`**, gdy serwer HTTP działa, niezależnie od załadowania plików płaskiej listy). Jest używana przez `HEALTHCHECK` w `Dockerfile` i `docker-compose.yml`, dzięki czemu kontener przyjmuje ruch (np. w trybie fallbacku MF) od razu po starcie.
-- **`/healthz`** — sonda diagnostyczna i gotowości lokalnych danych, która zwraca **`200 OK` (Healthy)**, gdy co najmniej jeden snapshot jest załadowany, oraz **`503 Service Unavailable` (Starting)**, gdy lokalny zestaw danych nie jest jeszcze gotowy. Brak lokalnego snapshotu nie wyłącza endpointów API: `check` może wtedy użyć fallbacku MF. Azure Container Apps domyślnie konfiguruje sondy TCP na porcie ingress, gdy nie zdefiniowano własnych sond; dlatego `/healthz` nie jest automatycznie używany jako readiness/liveness probe. Nie skonfiguruj go jako liveness probe, bo jego `503` w trakcie synchronizacji mógłby restartować działającą aplikację. [Dokumentacja sond ACA](https://learn.microsoft.com/en-us/azure/container-apps/health-probes).
+- **`/healthz`** — sonda diagnostyczna i gotowości lokalnych danych, która zwraca **`200 OK` (Healthy)**, gdy co najmniej jeden snapshot jest załadowany, oraz **`503 Service Unavailable` (Starting)**, gdy lokalny zestaw danych nie jest jeszcze gotowy. Brak lokalnego snapshotu nie wyłącza endpointów API: `check` używa wtedy fallbacku MF, a trasy `search` i `api2/status` działają niezależnie od plików płaskich. Azure Container Apps domyślnie konfiguruje sondy TCP na porcie ingress, gdy nie zdefiniowano własnych sond; dlatego `/healthz` nie jest automatycznie używany jako readiness/liveness probe. Nie skonfiguruj go jako liveness probe, bo jego `503` w trakcie synchronizacji mógłby restartować działającą aplikację. [Dokumentacja sond ACA](https://learn.microsoft.com/en-us/azure/container-apps/health-probes).
 
 Odpowiedź zawiera też `memoryAllocatedMb` (zarządzana sterta .NET), `processWorkingSetMiB` (pamięć robocza procesu) oraz `containerMemoryCurrentMiB` i `containerMemoryLimitMiB` odczytane z cgroup, jeśli system je udostępnia. Dzięki temu da się obserwować zużycie wobec limitu całego kontenera 1 GiB. `auditDroppedEntryCount` oznacza wpisy odrzucone przy pełnej kolejce; `auditFailedStorageEntryCount` obejmuje wpisy bez potwierdzonego zapisu, także po wyczerpaniu ponowień błędnej paczki. Liczniki dotyczą bieżącej repliki i resetują się po jej restarcie.
 
@@ -237,7 +243,7 @@ Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Fin
 | `WL-112`–`WL-115` | `400 Bad Request` | Brak NIP-u, błędna długość, niedozwolone znaki lub suma kontrolna. |
 | `WL-130` | `400 Bad Request` | Lista zawiera więcej niż 30 argumentów. |
 | `API-KEY-REQUIRED` | `401 Unauthorized` | Nowa trasa `search` lub WL2 wymaga skonfigurowanego klucza. |
-| `RATE-LIMIT` | `429 Too Many Requests` | Przekroczono dzienny limit zapytań dla danego klucza/IP lub serwer przetwarza więcej niż 16 równoległych zapytań. |
+| `RATE-LIMIT` | `429 Too Many Requests` | Przekroczono dzienny limit zapytań dla danego klucza/IP albo limit współbieżności (32 równoległe zapytania dla `check`/pozostałych tras, 8 dla tras proxy `search` i `api2/status`). |
 | `CLIENT-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego limitu skonfigurowanego klucza klienta. |
 | `MF-INVALID-INPUT` | `400 Bad Request` | Niepoprawny kształt żądania proxy. Błędne identyfikatory i daty przekazywane są do MF. |
 | `MF-API-QUOTA` | `429 Too Many Requests` | Wyczerpał się dzienny budżet odpowiedniej kategorii MF. |
@@ -255,7 +261,7 @@ Konfiguracja aplikacji może być przekazywana przez plik `appsettings.json` lub
 | :--- | :--- | :--- |
 | `MF_API_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/` | Bazowy adres hosta oficjalnego API MF dla check fallback i proxy pozostałych metod (bez końcowego `/api`). |
 | `MF_FLAT_FILE_BASE_URL` | `https://wykazpodatnikowvat.mf.gov.pl/plikplaski/` | Bazowy adres pobierania codziennych archiwów `.7z` pliku płaskiego MF. |
-| `CHECK_INCLUDE_LOCAL_METADATA` | `false` | Jeśli `true`, lokalna odpowiedź `check` zwraca także `requestDateTime` i lokalny `requestId` (`L...`). |
+| `CHECK_INCLUDE_LOCAL_METADATA` | `true` | Jeśli `true` (domyślnie), lokalna odpowiedź `check` zwraca także `requestDateTime` i lokalny `requestId` (`L...`). Ustaw `false`, aby je pominąć. |
 | `MF_API_SEARCH_DAILY_REQUEST_LIMIT` | `90` | Dzienny limit metod `search`; zakres 1–100. |
 | `MF_API_CHECK_DAILY_REQUEST_LIMIT` | `4500` | Dzienny limit fallbacku `check`; zakres 1–5000. |
 | `MF_API_WL2_DAILY_REQUEST_LIMIT` | `45000` | Dzienny limit WL2 status; zakres 1–50000. |
@@ -489,9 +495,14 @@ az containerapp revision restart \
    curl -i "https://${APP_URL}/healthz"
    ```
 
-3. **Weryfikacja rachunku bankowego (NIP):**
+3. **Weryfikacja rachunku bankowego (`check` po NIP):**
    ```bash
-   curl -i "https://${APP_URL}/k/${CLIENT_API_KEY}/api/check/nip/5260250995/bank-account/02102010260000140201648043"
+   curl -i "https://${APP_URL}/k/${CLIENT_API_KEY}/api/check/nip/5260250995/bank-account/02102010260000140201648043?date=$(date +%F)"
+   ```
+
+4. **Wyszukiwanie pełnych danych podmiotu (`search` po NIP):**
+   ```bash
+   curl -i "https://${APP_URL}/k/${CLIENT_API_KEY}/api/search/nip/5260250995?date=$(date +%F)"
    ```
 
 ---
@@ -538,7 +549,7 @@ W katalogu tym tworzone są:
 * `{RRRRMMDD}.7z.tmp`, `{RRRRMMDD}.bin.tmp`, `{RRRRMMDD}.suffix.bin.tmp` i `{RRRRMMDD}.order.bin.tmp` – pliki tymczasowe tworzone podczas pobierania i strumieniowego parsowania, usuwane po wygenerowaniu snapshotu.
 
 **Zasady retencji i usuwania:**
-Aplikacja utrzymuje artefakty snapshotów dla **3 ostatnich dni** (dzisiaj, wczoraj, przedwczoraj wg strefy `Europe/Warsaw`). `MultiDayWhiteListManager.EnforceRetentionPolicy()` usuwa starsze załadowane snapshoty; dodatkowe sprzątanie po synchronizacji usuwa przeterminowane, także osierocone `.bin`, sidecary, `.meta.json` i `.blob-pending` niezależnie od ich wieku. Pliki tymczasowe pobierania i parsowania (`.7z.tmp`, `.bin.tmp` oraz tymczasowe sidecary) mają osobną retencję 5 dni.
+Aplikacja utrzymuje artefakty snapshotów dla **3 ostatnich dni** (dzisiaj, wczoraj, przedwczoraj wg strefy `Europe/Warsaw`). `MultiDayWhiteListManager.EnforceRetentionPolicy()` usuwa starsze załadowane snapshoty; dodatkowe sprzątanie po synchronizacji usuwa przeterminowane, także osierocone `.bin`, sidecary, `.meta.json` i `.blob-pending` niezależnie od ich wieku. Pliki tymczasowe pobierania, parsowania i sortowania (`.7z.tmp`, `.bin.tmp`, tymczasowe sidecary oraz `.bin.tmp.run.*.tmp`) mają osobną retencję **6 godzin**.
 
 **W chmurze (Azure Container Apps):**
 Jeśli skonfigurowano `BLOB_STORAGE_URI`, `.bin`, sidecary i `.meta.json` są automatycznie wysyłane do **Azure Blob Storage**. Kolejne uruchomienia pobierają cały zestaw i weryfikują jego sumy kontrolne przed rejestracją snapshotu.

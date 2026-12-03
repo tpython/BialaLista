@@ -35,7 +35,7 @@ services:
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       TRUSTED_PROXY_NETWORKS: ${TRUSTED_PROXY_NETWORKS:-}
 
-      CHECK_INCLUDE_LOCAL_METADATA: ${CHECK_INCLUDE_LOCAL_METADATA:-false}
+      CHECK_INCLUDE_LOCAL_METADATA: ${CHECK_INCLUDE_LOCAL_METADATA:-true}
 
       # Opcjonalne (do trybu wieloinstancyjnego i trwałego audytu w Azure Storage):
       TABLE_STORAGE_URI: ${TABLE_STORAGE_URI:-}

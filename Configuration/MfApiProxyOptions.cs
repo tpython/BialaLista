@@ -15,7 +15,7 @@ public sealed class MfApiProxyOptions
     public int Wl2DailyRequestLimit { get; init; } = 45_000;
     public int RequestTimeoutSeconds { get; init; } = 15;
     public string QuotaTableName { get; init; } = "mfapiquota";
-    public bool IncludeLocalCheckMetadata { get; init; }
+    public bool IncludeLocalCheckMetadata { get; init; } = true;
     public TimeSpan RequestTimeout => TimeSpan.FromSeconds(RequestTimeoutSeconds);
 
     public static MfApiProxyOptions Load(IConfiguration configuration)
@@ -43,7 +43,8 @@ public sealed class MfApiProxyOptions
             rejectTrailingApiSegment: false);
         bool includeLocalCheckMetadata = ParseBool(
             configuration["CHECK_INCLUDE_LOCAL_METADATA"],
-            "CHECK_INCLUDE_LOCAL_METADATA");
+            "CHECK_INCLUDE_LOCAL_METADATA",
+            defaultValue: true);
 
         return new MfApiProxyOptions
         {
@@ -82,10 +83,10 @@ public sealed class MfApiProxyOptions
         return normalized.EndsWith('/') ? normalized : normalized + "/";
     }
 
-    private static bool ParseBool(string? configuredValue, string key)
+    private static bool ParseBool(string? configuredValue, string key, bool defaultValue = false)
     {
         if (string.IsNullOrWhiteSpace(configuredValue))
-            return false;
+            return defaultValue;
 
         if (bool.TryParse(configuredValue.Trim(), out bool parsed))
             return parsed;

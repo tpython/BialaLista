@@ -54,7 +54,7 @@ public sealed class MultiDayWhiteListManager : IDisposable
         _auditChannel = auditChannel;
         _mfApiRequestBudget = mfApiRequestBudget;
         _requestTimeout = proxyOptions?.RequestTimeout ?? TimeSpan.FromSeconds(15);
-        _includeLocalCheckMetadata = proxyOptions?.IncludeLocalCheckMetadata ?? false;
+        _includeLocalCheckMetadata = proxyOptions?.IncludeLocalCheckMetadata ?? true;
         _logger = logger;
     }
 
