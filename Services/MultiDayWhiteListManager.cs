@@ -3,6 +3,7 @@ namespace WhiteListApi.Services;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -458,74 +459,55 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
             Span<byte> fullHash = stackalloc byte[64];
             WhiteListHasher.ComputeFullHash(rawDate, identifier, bankAccount, fullHash, snapshot.BinaryStore.Iterations);
-            bool accountMatched = snapshot.BinaryStore.ContainsActiveFullHash(fullHash);
-            if (!accountMatched)
-                accountMatched = snapshot.MaskMatcher.TryMatchAnyMask(rawDate, identifier, bankAccount, snapshot.BinaryStore);
+            WhiteListHashMatch accountMatch = snapshot.BinaryStore.MatchFullHash(fullHash);
+            if (accountMatch != WhiteListHashMatch.Active)
+            {
+                WhiteListHashMatch maskMatch = snapshot.MaskMatcher.MatchAnyMask(
+                    rawDate, identifier, bankAccount, snapshot.BinaryStore);
+                if (maskMatch == WhiteListHashMatch.Active || accountMatch == WhiteListHashMatch.None)
+                    accountMatch = maskMatch;
+            }
 
-            bool nipOnlyMatched = false;
+            bool accountMatched = accountMatch != WhiteListHashMatch.None;
+            WhiteListHashMatch nipOnlyMatch = WhiteListHashMatch.None;
             if (!accountMatched && fallbackToNipOnly)
             {
                 WhiteListHasher.ComputeFullHash(
                     rawDate, identifier, ReadOnlySpan<char>.Empty, fullHash, snapshot.BinaryStore.Iterations);
-                nipOnlyMatched = snapshot.BinaryStore.ContainsActiveFullHash(fullHash);
+                nipOnlyMatch = snapshot.BinaryStore.MatchFullHash(fullHash);
             }
 
+            bool nipOnlyMatched = nipOnlyMatch != WhiteListHashMatch.None;
+            WhiteListHashMatch resolvedStatus = accountMatched ? accountMatch : nipOnlyMatch;
+            string? statusVat = resolvedStatus switch
+            {
+                WhiteListHashMatch.Active => "Czynny",
+                WhiteListHashMatch.Exempt => "Zwolniony",
+                _ => null
+            };
             string assignedStr = accountMatched ? "TAK" : "NIE";
-            string lookupMatch = accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE";
+            string? lookupMatch = fallbackToNipOnly
+                ? (accountMatched ? "ACCOUNT" : nipOnlyMatched ? "NIP_ONLY" : "NONE")
+                : null;
             DateTime nowUtc = DateTime.UtcNow;
             string reqId = CreateLocalRequestId();
             var auditEntry = new AuditLogEntry(
                 reqId, nowUtc.ToString("o"), dateIso, identifier, bankAccount, assignedStr, "LOCAL_BIN");
 
-            if (_includeLocalCheckMetadata)
-            {
-                string requestDateTime = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, PolandTimeZone)
-                    .ToString("dd-MM-yyyy HH:mm:ss", CultureInfo.InvariantCulture);
+            string? requestDateTime = _includeLocalCheckMetadata
+                ? TimeZoneInfo.ConvertTimeFromUtc(nowUtc, PolandTimeZone)
+                    .ToString("dd-MM-yyyy HH:mm:ss", CultureInfo.InvariantCulture)
+                : null;
+            string? responseRequestId = _includeLocalCheckMetadata ? reqId : null;
 
-                if (fallbackToNipOnly)
-                {
-                    return new LocalSnapshotCheckResult(Results.Ok(new
-                    {
-                        result = new
-                        {
-                            accountAssigned = assignedStr,
-                            lookupMatch,
-                            requestDateTime,
-                            requestId = reqId
-                        }
-                    }), auditEntry);
-                }
-
-                return new LocalSnapshotCheckResult(Results.Ok(new
-                {
-                    result = new
-                    {
-                        accountAssigned = assignedStr,
-                        requestDateTime,
-                        requestId = reqId
-                    }
-                }), auditEntry);
-            }
-
-            if (fallbackToNipOnly)
-            {
-                return new LocalSnapshotCheckResult(Results.Ok(new
-                {
-                    result = new
-                    {
-                        accountAssigned = assignedStr,
-                        lookupMatch
-                    }
-                }), auditEntry);
-            }
-
-            return new LocalSnapshotCheckResult(Results.Ok(new
-            {
-                result = new
-                {
-                    accountAssigned = assignedStr
-                }
-            }), auditEntry);
+            return new LocalSnapshotCheckResult(
+                Results.Ok(new LocalCheckResponse(new LocalCheckResultPayload(
+                    assignedStr,
+                    lookupMatch,
+                    statusVat,
+                    requestDateTime,
+                    responseRequestId))),
+                auditEntry);
         }
         catch (Exception ex)
         {
@@ -543,6 +525,14 @@ public sealed class MultiDayWhiteListManager : IDisposable
 
     private sealed record CachedCheckResult(string AccountAssigned, string MfRequestId, string RequestDateTime);
     private sealed record LocalSnapshotCheckResult(IResult Response, AuditLogEntry AuditEntry);
+    private sealed record LocalCheckResponse(
+        [property: JsonPropertyName("result")] LocalCheckResultPayload Result);
+    private sealed record LocalCheckResultPayload(
+        [property: JsonPropertyName("accountAssigned")] string AccountAssigned,
+        [property: JsonPropertyName("lookupMatch"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? LookupMatch,
+        [property: JsonPropertyName("statusVat"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StatusVat,
+        [property: JsonPropertyName("requestDateTime"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequestDateTime,
+        [property: JsonPropertyName("requestId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequestId);
 
     private sealed record FallbackOutcome(
         bool IsRawJson,

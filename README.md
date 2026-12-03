@@ -117,13 +117,15 @@ curl -X GET "http://localhost:8080/api/check/nip/5260250995/bank-account/0210201
 {
   "result": {
     "accountAssigned": "TAK",
+    "statusVat": "Czynny",
     "requestDateTime": "14-10-2026 19:30:15",
-    "requestId": "a7b3c2e1f4094d128b"
+    "requestId": "La7b3c2e1f4094d128"
   }
 }
 ```
 
-* `accountAssigned`: `"TAK"` (rachunek figuruje na Białej Liście) lub `"NIE"` (brak powiązania).
+* `accountAssigned`: `"TAK"` (rachunek figuruje na Białej Liście dla podatnika czynnego albo zwolnionego — zgodnie z API MF) lub `"NIE"` (brak powiązania).
+* `statusVat` *(zwracane warunkowo dla lokalnego snapshotu)*: `"Czynny"` albo `"Zwolniony"`, analogicznie do `/api/search/nip/{nip}`, jeśli udało się dopasować skrót w sekcji `skrotyPodatnikowCzynnych` lub `skrotyPodatnikowZwolnionych`. Gdy statusu nie da się ustalić (brak dopasowania w lokalnym snapshocie albo odpowiedź pochodzi z fallbacku MF `check`), pole `statusVat` nie jest zwracane.
 * `requestId` i `requestDateTime`: w odpowiedzi z fallbacku MF lub cache pochodzą bezpośrednio z MF. Dla lokalnego snapshotu są one domyślnie generowane lokalnie (`CHECK_INCLUDE_LOCAL_METADATA=true`: lokalny czas `requestDateTime` oraz lokalny `requestId` z prefiksem `L...`). Po ustawieniu `CHECK_INCLUDE_LOCAL_METADATA=false` lokalny snapshot pomija oba pola; identyfikator wpisu audytowego pozostaje wewnętrzny.
 
 Gdy `fallbackToNipOnly=true` i odpowiedź pochodzi z lokalnego snapshotu, wynik zawiera dodatkowe pole `lookupMatch`:
@@ -132,7 +134,10 @@ Gdy `fallbackToNipOnly=true` i odpowiedź pochodzi z lokalnego snapshotu, wynik 
 {
   "result": {
     "accountAssigned": "NIE",
-    "lookupMatch": "NIP_ONLY"
+    "lookupMatch": "NIP_ONLY",
+    "statusVat": "Czynny",
+    "requestDateTime": "14-10-2026 19:30:15",
+    "requestId": "La7b3c2e1f4094d128"
   }
 }
 ```

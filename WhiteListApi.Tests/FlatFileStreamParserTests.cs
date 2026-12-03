@@ -130,6 +130,10 @@ public class FlatFileStreamParserTests
             Assert.True(store.ContainsActiveFullHash(firstHashBytes));
             Assert.True(store.ContainsActiveFullHash(collidingHashBytes));
             Assert.False(store.ContainsActiveFullHash(exemptHashBytes));
+            Assert.Equal(WhiteListHashMatch.Active, store.MatchFullHash(firstHashBytes));
+            Assert.Equal(WhiteListHashMatch.Active, store.MatchFullHash(collidingHashBytes));
+            Assert.Equal(WhiteListHashMatch.Exempt, store.MatchFullHash(exemptHashBytes));
+            Assert.Equal(WhiteListHashMatch.None, store.MatchFullHash(missingHashBytes));
         }
         finally
         {
@@ -191,6 +195,41 @@ public class FlatFileStreamParserTests
                 singleRunBin, singleArtifacts.SuffixPath, singleArtifacts.OrderPath,
                 multiRunBin, multiArtifacts.SuffixPath, multiArtifacts.OrderPath
             })
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MatchFullHash_PrioritizesActiveOverExempt_WhenDuplicateExists()
+    {
+        string duplicateHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + new string('9', 96);
+        string json = $$"""
+        {
+          "naglowek": {
+            "dataGenerowaniaDanych": "2026-10-14",
+            "liczbaTransformacji": 5000
+          },
+          "skrotyPodatnikowZwolnionych": ["{{duplicateHash}}"],
+          "skrotyPodatnikowCzynnych": ["{{duplicateHash}}"],
+          "maski": []
+        }
+        """;
+
+        string tempBin = Path.GetTempFileName();
+        FlatFileArtifactPaths artifacts = FlatFileArtifactPaths.FromBinaryPath(tempBin);
+        try
+        {
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
+            var metadata = await FlatFileStreamParser.ParseAndConvertAsync(stream, tempBin, CancellationToken.None);
+
+            using var store = new WhiteListBinaryStore(tempBin, metadata.Iterations, metadata.TotalHashesCount);
+            Assert.Equal(WhiteListHashMatch.Active, store.MatchFullHash(Convert.FromHexString(duplicateHash)));
+        }
+        finally
+        {
+            foreach (string path in new[] { tempBin, artifacts.SuffixPath, artifacts.OrderPath })
             {
                 if (File.Exists(path)) File.Delete(path);
             }

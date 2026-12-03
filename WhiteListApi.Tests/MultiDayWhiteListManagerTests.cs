@@ -63,12 +63,11 @@ public class MultiDayWhiteListManagerTests
             var okResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
             Assert.NotNull(okResult.Value);
 
-            dynamic val = okResult.Value;
-            string assigned = val.result.accountAssigned;
-            Assert.Equal("TAK", assigned);
             JsonElement localJson = JsonSerializer.SerializeToElement(okResult.Value);
+            Assert.Equal("TAK", localJson.GetProperty("result").GetProperty("accountAssigned").GetString());
             string requestId = localJson.GetProperty("result").GetProperty("requestId").GetString()!;
             string requestDateTime = localJson.GetProperty("result").GetProperty("requestDateTime").GetString()!;
+            Assert.Equal("Czynny", localJson.GetProperty("result").GetProperty("statusVat").GetString());
             Assert.StartsWith("L", requestId, StringComparison.Ordinal);
             Assert.True(requestId.Length <= 18);
             Assert.Equal(19, requestDateTime.Length);
@@ -210,6 +209,7 @@ public class MultiDayWhiteListManagerTests
         var result1 = await manager.CheckAccountAsync("5260250995", "94102010260000140201648043", "2026-10-14", "nip", CancellationToken.None);
         var contentResult1 = Assert.IsAssignableFrom<IContentTypeHttpResult>(result1);
         Assert.Equal(200, (result1 as IStatusCodeHttpResult)?.StatusCode);
+        Assert.DoesNotContain("statusVat", ((Microsoft.AspNetCore.Http.HttpResults.ContentHttpResult)result1).ResponseContent ?? string.Empty, StringComparison.Ordinal);
         Assert.Equal(1, fakeHandler.CallCount);
         Assert.Equal(1, budget.CallCount);
         Assert.Equal(MfApiRequestCategory.Check, budget.LastCategory);
@@ -221,6 +221,7 @@ public class MultiDayWhiteListManagerTests
         JsonElement cachedJson = JsonSerializer.SerializeToElement(cachedValue.Value);
         Assert.Equal("20261014-mf-test-123", cachedJson.GetProperty("result").GetProperty("requestId").GetString());
         Assert.Equal("14-10-2026 18:00:00", cachedJson.GetProperty("result").GetProperty("requestDateTime").GetString());
+        Assert.False(cachedJson.GetProperty("result").TryGetProperty("statusVat", out _));
         Assert.Equal(1, fakeHandler.CallCount);
         Assert.Equal(1, budget.CallCount);
         Assert.Equal(MfApiRequestCategory.Check, budget.LastCategory);
@@ -391,6 +392,169 @@ public class MultiDayWhiteListManagerTests
                 Assert.False(resultJson.TryGetProperty("requestId", out _));
                 Assert.False(resultJson.TryGetProperty("requestDateTime", out _));
             }
+        }
+        finally
+        {
+            if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("active-account", false, "TAK", "Czynny", null)]
+    [InlineData("active-account", true, "TAK", "Czynny", "ACCOUNT")]
+    [InlineData("exempt-account", false, "TAK", "Zwolniony", null)]
+    [InlineData("exempt-account", true, "TAK", "Zwolniony", "ACCOUNT")]
+    [InlineData("none", false, "NIE", null, null)]
+    [InlineData("active-nip-only", true, "NIE", "Czynny", "NIP_ONLY")]
+    [InlineData("exempt-nip-only", true, "NIE", "Zwolniony", "NIP_ONLY")]
+    [InlineData("none", true, "NIE", null, "NONE")]
+    public async Task CheckAccountAsync_ReturnsStatusVatOnlyWhenKnown_FromLocalSnapshot(
+        string scenario,
+        bool fallbackToNipOnly,
+        string expectedAssigned,
+        string? expectedStatusVat,
+        string? expectedLookupMatch)
+    {
+        string dateIso = "2026-10-14";
+        string rawDate = "20261014";
+        string nip = "5260250995";
+        string account = "94102010260000140201648043";
+        string otherAccount = "61109010140000071219812874";
+
+        Span<byte> fullHash = stackalloc byte[64];
+        bool isActive;
+        switch (scenario)
+        {
+            case "active-account":
+                WhiteListHasher.ComputeFullHash(rawDate, nip, account, fullHash, iterations: 10);
+                isActive = true;
+                break;
+            case "exempt-account":
+                WhiteListHasher.ComputeFullHash(rawDate, nip, account, fullHash, iterations: 10);
+                isActive = false;
+                break;
+            case "active-nip-only":
+                WhiteListHasher.ComputeFullHash(rawDate, nip, ReadOnlySpan<char>.Empty, fullHash, iterations: 10);
+                isActive = true;
+                break;
+            case "exempt-nip-only":
+                WhiteListHasher.ComputeFullHash(rawDate, nip, ReadOnlySpan<char>.Empty, fullHash, iterations: 10);
+                isActive = false;
+                break;
+            default:
+                WhiteListHasher.ComputeFullHash(rawDate, nip, otherAccount, fullHash, iterations: 10);
+                isActive = true;
+                break;
+        }
+
+        UInt128 prefix = BinaryPrimitives.ReadUInt128BigEndian(fullHash[..16]);
+        string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
+        try
+        {
+            byte[] bytes = new byte[16];
+            MemoryMarshal.Write(bytes, in prefix);
+            File.WriteAllBytes(tempBin, bytes);
+            File.WriteAllBytes(suffixPath, fullHash[16..].ToArray());
+            byte[] orderBytes = new byte[sizeof(int)];
+            int encodedIndex = isActive ? int.MinValue : 0;
+            BinaryPrimitives.WriteInt32LittleEndian(orderBytes, encodedIndex);
+            File.WriteAllBytes(orderPath, orderBytes);
+
+            var cache = new MemoryCache(new MemoryCacheOptions());
+            var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+            using var manager = new MultiDayWhiteListManager(
+                new DummyHttpClientFactory(),
+                cache,
+                auditService,
+                NullLogger<MultiDayWhiteListManager>.Instance,
+                new StubMfApiRequestBudget(true));
+
+            manager.RegisterOrUpdateDay(dateIso, tempBin, 10, [], expectedHashCount: 1);
+
+            IResult result = await manager.CheckAccountAsync(
+                nip, account, dateIso, "nip", CancellationToken.None, fallbackToNipOnly);
+            var okResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
+            JsonElement resultJson = JsonSerializer.SerializeToElement(okResult.Value).GetProperty("result");
+
+            Assert.Equal(expectedAssigned, resultJson.GetProperty("accountAssigned").GetString());
+            if (expectedStatusVat is null)
+            {
+                Assert.False(resultJson.TryGetProperty("statusVat", out _));
+            }
+            else
+            {
+                Assert.Equal(expectedStatusVat, resultJson.GetProperty("statusVat").GetString());
+            }
+
+            if (expectedLookupMatch is null)
+            {
+                Assert.False(resultJson.TryGetProperty("lookupMatch", out _));
+            }
+            else
+            {
+                Assert.Equal(expectedLookupMatch, resultJson.GetProperty("lookupMatch").GetString());
+            }
+        }
+        finally
+        {
+            if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
+        }
+    }
+
+    [Fact]
+    public async Task CheckAccountAsync_ReturnsTakAndStatusVatZwolniony_WhenMatchedByExemptMask()
+    {
+        string dateIso = "2026-10-14";
+        string rawDate = "20261014";
+        string nip = "5260250995";
+        string realAccount = "94102010260000140201648043";
+        string mask = "9410201026YYYYYYXXXXXXXXXX";
+
+        Span<char> maskedAccount = stackalloc char[26];
+        Assert.True(VirtualAccountMaskMatcher.TryApplyMask(realAccount, mask, maskedAccount));
+
+        Span<byte> fullHash = stackalloc byte[64];
+        WhiteListHasher.ComputeFullHash(rawDate, nip, maskedAccount, fullHash, iterations: 10);
+        UInt128 prefix = BinaryPrimitives.ReadUInt128BigEndian(fullHash[..16]);
+
+        string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
+        try
+        {
+            byte[] bytes = new byte[16];
+            MemoryMarshal.Write(bytes, in prefix);
+            File.WriteAllBytes(tempBin, bytes);
+            File.WriteAllBytes(suffixPath, fullHash[16..].ToArray());
+            byte[] orderBytes = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(orderBytes, 0);
+            File.WriteAllBytes(orderPath, orderBytes);
+
+            var cache = new MemoryCache(new MemoryCacheOptions());
+            var auditService = new AuditLogChannelService(new EmptyServiceProvider(), NullLogger<AuditLogChannelService>.Instance);
+            using var manager = new MultiDayWhiteListManager(
+                new DummyHttpClientFactory(),
+                cache,
+                auditService,
+                NullLogger<MultiDayWhiteListManager>.Instance,
+                new StubMfApiRequestBudget(true));
+
+            manager.RegisterOrUpdateDay(dateIso, tempBin, 10, [mask], expectedHashCount: 1);
+
+            IResult result = await manager.CheckAccountAsync(
+                nip, realAccount, dateIso, "nip", CancellationToken.None, fallbackToNipOnly: true);
+            var okResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
+            JsonElement resultJson = JsonSerializer.SerializeToElement(okResult.Value).GetProperty("result");
+
+            Assert.Equal("TAK", resultJson.GetProperty("accountAssigned").GetString());
+            Assert.Equal("Zwolniony", resultJson.GetProperty("statusVat").GetString());
+            Assert.Equal("ACCOUNT", resultJson.GetProperty("lookupMatch").GetString());
         }
         finally
         {

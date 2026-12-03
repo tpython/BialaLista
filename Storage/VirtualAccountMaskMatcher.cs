@@ -33,21 +33,35 @@ public sealed class VirtualAccountMaskMatcher
         ReadOnlySpan<char> identifier,
         ReadOnlySpan<char> bankAccount,
         WhiteListBinaryStore store)
+        => MatchAnyMask(dateYyyyMmDd, identifier, bankAccount, store) == WhiteListHashMatch.Active;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public WhiteListHashMatch MatchAnyMask(
+        ReadOnlySpan<char> dateYyyyMmDd,
+        ReadOnlySpan<char> identifier,
+        ReadOnlySpan<char> bankAccount,
+        WhiteListBinaryStore store)
     {
         uint bankKey = GetBankPrefixKey(bankAccount);
-        if (!_masksByBankPrefix.TryGetValue(bankKey, out string[]? candidateMasks)) return false;
+        if (!_masksByBankPrefix.TryGetValue(bankKey, out string[]? candidateMasks))
+            return WhiteListHashMatch.None;
 
         Span<char> maskedAccount = stackalloc char[26];
         Span<byte> fullHash = stackalloc byte[64];
+        WhiteListHashMatch bestMatch = WhiteListHashMatch.None;
         foreach (string mask in candidateMasks)
         {
             if (TryApplyMask(bankAccount, mask.AsSpan(), maskedAccount))
             {
                 WhiteListHasher.ComputeFullHash(dateYyyyMmDd, identifier, maskedAccount, fullHash, store.Iterations);
-                if (store.ContainsActiveFullHash(fullHash)) return true;
+                WhiteListHashMatch match = store.MatchFullHash(fullHash);
+                if (match == WhiteListHashMatch.Active)
+                    return WhiteListHashMatch.Active;
+                if (match == WhiteListHashMatch.Exempt)
+                    bestMatch = WhiteListHashMatch.Exempt;
             }
         }
-        return false;
+        return bestMatch;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

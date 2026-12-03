@@ -3,6 +3,13 @@ namespace WhiteListApi.Storage;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 
+public enum WhiteListHashMatch
+{
+    None = 0,
+    Active = 1,
+    Exempt = 2
+}
+
 public sealed class WhiteListBinaryStore : IDisposable
 {
     private const int Sha512SuffixBytes = 48;
@@ -164,13 +171,16 @@ public sealed class WhiteListBinaryStore : IDisposable
         return new ReadOnlySpan<UInt128>(_pointer, _elementsCount).BinarySearch(targetHash) >= 0;
     }
 
-    public unsafe bool ContainsFullHash(ReadOnlySpan<byte> fullHash)
-        => ContainsFullHash(fullHash, activeOnly: false);
+    public WhiteListHashMatch MatchFullHash(ReadOnlySpan<byte> fullHash)
+        => MatchFullHashCore(fullHash, activeOnly: false);
 
-    public unsafe bool ContainsActiveFullHash(ReadOnlySpan<byte> fullHash)
-        => ContainsFullHash(fullHash, activeOnly: true);
+    public bool ContainsFullHash(ReadOnlySpan<byte> fullHash)
+        => MatchFullHashCore(fullHash, activeOnly: false) != WhiteListHashMatch.None;
 
-    private unsafe bool ContainsFullHash(ReadOnlySpan<byte> fullHash, bool activeOnly)
+    public bool ContainsActiveFullHash(ReadOnlySpan<byte> fullHash)
+        => MatchFullHashCore(fullHash, activeOnly: true) == WhiteListHashMatch.Active;
+
+    private unsafe WhiteListHashMatch MatchFullHashCore(ReadOnlySpan<byte> fullHash, bool activeOnly)
     {
         if (fullHash.Length != 64)
             throw new ArgumentException("Pełny skrót SHA-512 musi mieć 64 bajty.", nameof(fullHash));
@@ -181,11 +191,12 @@ public sealed class WhiteListBinaryStore : IDisposable
         var hashes = new ReadOnlySpan<UInt128>(_pointer, _elementsCount);
         int index = hashes.BinarySearch(prefix);
         if (index < 0)
-            return false;
+            return WhiteListHashMatch.None;
 
         while (index > 0 && hashes[index - 1] == prefix)
             index--;
 
+        bool foundExempt = false;
         for (; index < _elementsCount && hashes[index] == prefix; index++)
         {
             int encodedSourceIndex = BinaryPrimitives.ReadInt32LittleEndian(
@@ -198,10 +209,15 @@ public sealed class WhiteListBinaryStore : IDisposable
             var suffix = new ReadOnlySpan<byte>(
                 _suffixPointer + ((long)sourceIndex * Sha512SuffixBytes), Sha512SuffixBytes);
             if (fullHash[16..].SequenceEqual(suffix))
-                return true;
+            {
+                if (isActive)
+                    return WhiteListHashMatch.Active;
+
+                foundExempt = true;
+            }
         }
 
-        return false;
+        return foundExempt ? WhiteListHashMatch.Exempt : WhiteListHashMatch.None;
     }
 
     public unsafe void Dispose()

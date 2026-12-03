@@ -116,15 +116,100 @@ public class VirtualAccountMaskMatcherTests
             // 1. Prawdziwe konto wirtualne powinno zostać dopasowane przez maskę
             bool matched = matcher.TryMatchAnyMask(date, nip, realAccount, store);
             Assert.True(matched);
+            Assert.Equal(WhiteListHashMatch.Active, matcher.MatchAnyMask(date, nip, realAccount, store));
 
             // 2. Inny NIP nie powinien zostać dopasowany
             bool matchedOtherNip = matcher.TryMatchAnyMask(date, "1111111111", realAccount, store);
             Assert.False(matchedOtherNip);
+            Assert.Equal(WhiteListHashMatch.None, matcher.MatchAnyMask(date, "1111111111", realAccount, store));
 
             // 3. Inne konto (np. z innym kodem banku) nie powinno zostać dopasowane
             string otherAccount = "61109010140000071219812874";
             bool matchedOtherAccount = matcher.TryMatchAnyMask(date, nip, otherAccount, store);
             Assert.False(matchedOtherAccount);
+            Assert.Equal(WhiteListHashMatch.None, matcher.MatchAnyMask(date, nip, otherAccount, store));
+        }
+        finally
+        {
+            if (File.Exists(tempBin)) File.Delete(tempBin);
+            if (File.Exists(suffixPath)) File.Delete(suffixPath);
+            if (File.Exists(orderPath)) File.Delete(orderPath);
+        }
+    }
+
+    [Fact]
+    public void MatchAnyMask_ReturnsExemptAndPrioritizesActiveOverExempt()
+    {
+        string date = "20261014";
+        string nip = "5260250995";
+        string realAccount = "94102010260000140201648043";
+        string exemptMask = "9410201026YYYYYYXXXXXXXXXX";
+        string activeMask = "941020YYYYYYYYYYXXXXXXXXXX";
+
+        Span<char> exemptMasked = stackalloc char[26];
+        Span<char> activeMasked = stackalloc char[26];
+        Assert.True(VirtualAccountMaskMatcher.TryApplyMask(realAccount, exemptMask, exemptMasked));
+        Assert.True(VirtualAccountMaskMatcher.TryApplyMask(realAccount, activeMask, activeMasked));
+
+        Span<byte> exemptFullHash = stackalloc byte[64];
+        Span<byte> activeFullHash = stackalloc byte[64];
+        WhiteListHasher.ComputeFullHash(date, nip, exemptMasked, exemptFullHash, iterations: 10);
+        WhiteListHasher.ComputeFullHash(date, nip, activeMasked, activeFullHash, iterations: 10);
+
+        UInt128 exemptPrefix = BinaryPrimitives.ReadUInt128BigEndian(exemptFullHash[..16]);
+        UInt128 activePrefix = BinaryPrimitives.ReadUInt128BigEndian(activeFullHash[..16]);
+
+        string tempBin = Path.GetTempFileName();
+        string suffixPath = tempBin + ".suffix.bin";
+        string orderPath = tempBin + ".order.bin";
+        try
+        {
+            byte[] singlePrefix = new byte[16];
+            MemoryMarshal.Write(singlePrefix, in exemptPrefix);
+            File.WriteAllBytes(tempBin, singlePrefix);
+            File.WriteAllBytes(suffixPath, exemptFullHash[16..].ToArray());
+            byte[] singleOrder = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(singleOrder, 0);
+            File.WriteAllBytes(orderPath, singleOrder);
+
+            using (var exemptStore = new WhiteListBinaryStore(tempBin, iterations: 10))
+            {
+                var matcher = new VirtualAccountMaskMatcher([exemptMask]);
+                Assert.Equal(WhiteListHashMatch.Exempt, matcher.MatchAnyMask(date, nip, realAccount, exemptStore));
+                Assert.False(matcher.TryMatchAnyMask(date, nip, realAccount, exemptStore));
+            }
+
+            // Gdy obie maski pasują, Active ma pierwszeństwo niezależnie od kolejności masek.
+            bool exemptFirst = exemptPrefix <= activePrefix;
+            byte[] twoPrefixes = new byte[32];
+            byte[] twoSuffixes = new byte[96];
+            byte[] twoOrders = new byte[2 * sizeof(int)];
+            if (exemptFirst)
+            {
+                MemoryMarshal.Write(twoPrefixes.AsSpan(0, 16), in exemptPrefix);
+                MemoryMarshal.Write(twoPrefixes.AsSpan(16, 16), in activePrefix);
+                exemptFullHash[16..].CopyTo(twoSuffixes.AsSpan(0, 48));
+                activeFullHash[16..].CopyTo(twoSuffixes.AsSpan(48, 48));
+                BinaryPrimitives.WriteInt32LittleEndian(twoOrders.AsSpan(0, 4), 0);
+                BinaryPrimitives.WriteInt32LittleEndian(twoOrders.AsSpan(4, 4), int.MinValue | 1);
+            }
+            else
+            {
+                MemoryMarshal.Write(twoPrefixes.AsSpan(0, 16), in activePrefix);
+                MemoryMarshal.Write(twoPrefixes.AsSpan(16, 16), in exemptPrefix);
+                activeFullHash[16..].CopyTo(twoSuffixes.AsSpan(0, 48));
+                exemptFullHash[16..].CopyTo(twoSuffixes.AsSpan(48, 48));
+                BinaryPrimitives.WriteInt32LittleEndian(twoOrders.AsSpan(0, 4), int.MinValue);
+                BinaryPrimitives.WriteInt32LittleEndian(twoOrders.AsSpan(4, 4), 1);
+            }
+
+            File.WriteAllBytes(tempBin, twoPrefixes);
+            File.WriteAllBytes(suffixPath, twoSuffixes);
+            File.WriteAllBytes(orderPath, twoOrders);
+
+            using var bothStore = new WhiteListBinaryStore(tempBin, iterations: 10);
+            var bothMatcher = new VirtualAccountMaskMatcher([exemptMask, activeMask]);
+            Assert.Equal(WhiteListHashMatch.Active, bothMatcher.MatchAnyMask(date, nip, realAccount, bothStore));
         }
         finally
         {
