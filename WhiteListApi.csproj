@@ -7,6 +7,13 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <DefaultItemExcludes>$(DefaultItemExcludes);WhiteListApi.Tests/**</DefaultItemExcludes>
   </PropertyGroup>
+  <PropertyGroup Condition="Exists('$(MSBuildProjectDirectory)/VERSION')">
+    <_ProjectVersion>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/VERSION').Trim())</_ProjectVersion>
+    <Version Condition="'$(_ProjectVersion)' != ''">$(_ProjectVersion)</Version>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/VERSION')">
+    <Content Include="VERSION" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Azure.Data.Tables" Version="12.13.0" />
     <PackageReference Include="Azure.Identity" Version="1.21.0" />

@@ -212,6 +212,7 @@ app.MapGet("/api/check/regon/{regon}/bank-account/{bankAccount}",
         => checkHandler(regon, bankAccount, date, "regon", false, mgr, ct));
 
 app.MapMfApiProxyEndpoints();
+app.MapVersionEndpoints(AppVersionProvider.GetVersion(app.Environment.ContentRootPath));
 
 app.Run();
 

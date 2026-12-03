@@ -208,17 +208,21 @@ Limit czasu `MF_API_REQUEST_TIMEOUT_SECONDS` obejmuje także oczekiwanie na wsp�
 
 API MF 1.6.2 nie udostępnia technicznej trasy wyszukiwania po nazwie podmiotu, więc nie ma jej w proxy.
 
-### 3.4. Sondy diagnostyczne i gotowości (`/livez` i `/healthz`)
+### 3.4. Sondy diagnostyczne, gotowości i wersja (`/livez`, `/healthz`, `/version`)
 
 ```http
 GET /livez
 GET /healthz
+GET /version?apiKey=YOUR_CONFIGURED_KEY
+GET /k/{apiKey}/version
 ```
 
 - **`/livez`** — lekka sonda liveness (zwraca **`200 OK`**, gdy serwer HTTP działa, niezależnie od załadowania plików płaskiej listy). Jest używana przez `HEALTHCHECK` w `Dockerfile` i `docker-compose.yml`, dzięki czemu kontener przyjmuje ruch (np. w trybie fallbacku MF) od razu po starcie.
 - **`/healthz`** — sonda diagnostyczna i gotowości lokalnych danych, która zwraca **`200 OK` (Healthy)**, gdy co najmniej jeden snapshot jest załadowany, oraz **`503 Service Unavailable` (Starting)**, gdy lokalny zestaw danych nie jest jeszcze gotowy. Brak lokalnego snapshotu nie wyłącza endpointów API: `check` używa wtedy fallbacku MF, a trasy `search` i `api2/status` działają niezależnie od plików płaskich. Azure Container Apps domyślnie konfiguruje sondy TCP na porcie ingress, gdy nie zdefiniowano własnych sond; dlatego `/healthz` nie jest automatycznie używany jako readiness/liveness probe. Nie skonfiguruj go jako liveness probe, bo jego `503` w trakcie synchronizacji mógłby restartować działającą aplikację. [Dokumentacja sond ACA](https://learn.microsoft.com/en-us/azure/container-apps/health-probes).
 
-Odpowiedź zawiera też `memoryAllocatedMb` (zarządzana sterta .NET), `processWorkingSetMiB` (pamięć robocza procesu) oraz `containerMemoryCurrentMiB` i `containerMemoryLimitMiB` odczytane z cgroup, jeśli system je udostępnia. Dzięki temu da się obserwować zużycie wobec limitu całego kontenera 1 GiB. `auditDroppedEntryCount` oznacza wpisy odrzucone przy pełnej kolejce; `auditFailedStorageEntryCount` obejmuje wpisy bez potwierdzonego zapisu, także po wyczerpaniu ponowień błędnej paczki. Liczniki dotyczą bieżącej repliki i resetują się po jej restarcie.
+- **`/version`** — zwraca aktualną wersję aplikacji z pliku `VERSION` w formacie JSON (`{"version":"1.1.0"}`). Wymaga skonfigurowanego klucza klienta z `CLIENT_QUOTAS` (przekazanego w `/k/{apiKey}/version` albo `?apiKey=...`); brak lub nieznany klucz zwraca `401 Unauthorized` (`API-KEY-REQUIRED`).
+
+Odpowiedź `/healthz` zawiera też `memoryAllocatedMb` (zarządzana sterta .NET), `processWorkingSetMiB` (pamięć robocza procesu) oraz `containerMemoryCurrentMiB` i `containerMemoryLimitMiB` odczytane z cgroup, jeśli system je udostępnia. Dzięki temu da się obserwować zużycie wobec limitu całego kontenera 1 GiB. `auditDroppedEntryCount` oznacza wpisy odrzucone przy pełnej kolejce; `auditFailedStorageEntryCount` obejmuje wpisy bez potwierdzonego zapisu, także po wyczerpaniu ponowień błędnej paczki. Liczniki dotyczą bieżącej repliki i resetują się po jej restarcie.
 
 ```json
 {
@@ -247,7 +251,7 @@ Format i kody błędów są zgodne ze specyfikacją techniczną Ministerstwa Fin
 | `WL-108`–`WL-111` | `400 Bad Request` | Brak NRB, błędna długość, niedozwolone znaki lub suma kontrolna. |
 | `WL-112`–`WL-115` | `400 Bad Request` | Brak NIP-u, błędna długość, niedozwolone znaki lub suma kontrolna. |
 | `WL-130` | `400 Bad Request` | Lista zawiera więcej niż 30 argumentów. |
-| `API-KEY-REQUIRED` | `401 Unauthorized` | Nowa trasa `search` lub WL2 wymaga skonfigurowanego klucza. |
+| `API-KEY-REQUIRED` | `401 Unauthorized` | Trasa wymagająca klucza klienta (`search`, WL2 lub `/version`) otrzymała brakujący lub nieznany klucz. |
 | `RATE-LIMIT` | `429 Too Many Requests` | Przekroczono dzienny limit zapytań dla danego klucza/IP albo limit współbieżności (32 równoległe zapytania dla `check`/pozostałych tras, 8 dla tras proxy `search` i `api2/status`). |
 | `CLIENT-QUOTA-UNAVAILABLE` | `503 Service Unavailable` | Nie można bezpiecznie sprawdzić współdzielonego limitu skonfigurowanego klucza klienta. |
 | `MF-INVALID-INPUT` | `400 Bad Request` | Niepoprawny kształt żądania proxy. Błędne identyfikatory i daty przekazywane są do MF. |
