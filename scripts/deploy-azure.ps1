@@ -116,8 +116,17 @@ if ($imageRegistry -eq 'dockerhub' -and
     ([string]::IsNullOrWhiteSpace($DockerHubUsername) -xor [string]::IsNullOrWhiteSpace($DockerHubToken))) {
     throw 'Dla prywatnego Docker Hub podaj oba: -DockerHubUsername i -DockerHubToken.'
 }
+$rootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$appVersion = ''
+$versionFile = Join-Path $rootDir 'VERSION'
+if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
+    $appVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+}
 if ([string]::IsNullOrWhiteSpace($ImageTag)) {
-    $ImageTag = Get-Date -Format 'yyyyMMddHHmmss'
+    $ImageTag = if (-not [string]::IsNullOrWhiteSpace($appVersion)) { $appVersion } else { Get-Date -Format 'yyyyMMddHHmmss' }
+}
+if ([string]::IsNullOrWhiteSpace($appVersion)) {
+    $appVersion = $ImageTag
 }
 if ([string]::IsNullOrWhiteSpace($AcrResourceGroup)) {
     $AcrResourceGroup = $ResourceGroup
@@ -238,7 +247,6 @@ if (-not $environmentExists) {
 }
 
 Write-Host '[5/6] Budowanie obrazu / wdrazanie aplikacji...' -ForegroundColor Yellow
-$rootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 $appEnvVars = @(
     "BLOB_STORAGE_URI=https://$StorageAccount.blob.core.windows.net/$BlobContainerName",
@@ -284,7 +292,8 @@ if ($DeployMode -eq 'source') {
         $Image = "$AcrName.azurecr.io/whitelist-api:$ImageTag"
         $imageRegistry = 'acr'
         Invoke-AzChecked 'Budowanie i publikowanie obrazu Docker w ACR' @(
-            'acr', 'build', '--registry', $AcrName, '--image', "whitelist-api:$ImageTag", $rootDir
+            'acr', 'build', '--registry', $AcrName, '--image', "whitelist-api:$ImageTag",
+            '--build-arg', "APP_VERSION=$appVersion", $rootDir
         )
     }
 

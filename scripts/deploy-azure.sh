@@ -17,8 +17,15 @@ TRUSTED_PROXY_NETWORKS="${TRUSTED_PROXY_NETWORKS:-}"
 DEPLOY_MODE="${DEPLOY_MODE:-source}"
 ACR_NAME="${ACR_NAME:-}"
 ACR_RESOURCE_GROUP="${ACR_RESOURCE_GROUP:-$RESOURCE_GROUP}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_VERSION=""
+if [[ -f "${ROOT_DIR}/VERSION" ]]; then
+  APP_VERSION="$(tr -d '\r\n' < "${ROOT_DIR}/VERSION" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+fi
+
 IMAGE="${IMAGE:-}"
-IMAGE_TAG="${IMAGE_TAG:-$(date -u +%Y%m%d%H%M%S)}"
+IMAGE_TAG="${IMAGE_TAG:-${APP_VERSION:-$(date -u +%Y%m%d%H%M%S)}}"
+APP_VERSION="${APP_VERSION:-$IMAGE_TAG}"
 DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:-}"
 DOCKERHUB_TOKEN="${DOCKERHUB_TOKEN:-}"
 IMAGE_REGISTRY=""
@@ -217,7 +224,6 @@ else
 fi
 
 echo "[5/6] Budowanie obrazu / wdrażanie aplikacji..."
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 app_env_vars=(
   "BLOB_STORAGE_URI=https://${STORAGE_ACCOUNT}.blob.core.windows.net/${BLOB_CONTAINER_NAME}"
@@ -253,7 +259,8 @@ else
     fi
     IMAGE="${ACR_NAME}.azurecr.io/whitelist-api:${IMAGE_TAG}"
     az_checked 'Budowanie i publikowanie obrazu Docker w ACR' acr build \
-      --registry "$ACR_NAME" --image "whitelist-api:${IMAGE_TAG}" "$ROOT_DIR"
+      --registry "$ACR_NAME" --image "whitelist-api:${IMAGE_TAG}" \
+      --build-arg "APP_VERSION=${APP_VERSION}" "$ROOT_DIR"
     IMAGE_REGISTRY="acr"
   fi
 

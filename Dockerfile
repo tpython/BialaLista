@@ -6,6 +6,8 @@ COPY . .
 RUN dotnet publish "WhiteListApi.csproj" -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+ARG APP_VERSION=""
+LABEL org.opencontainers.image.version="${APP_VERSION}"
 WORKDIR /app
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080

@@ -386,7 +386,7 @@ IMAGE="docker.io/mojekonto/whitelist-api:sha-<commit>" \
 Odpowiedniki parametrów PowerShell to `-DeployMode image -Image "mojrejestr.azurecr.io/whitelist-api:v1.2.0" -AcrResourceGroup "rg-rejestru"` oraz `-DeployMode build-image -AcrName "mojrejestr" -AcrResourceGroup "rg-rejestru" -ImageTag "v1.2.0"`. Docker Hub można wdrożyć przez `-DeployMode image -Image "docker.io/mojekonto/whitelist-api:sha-<commit>"`. Przy `build-image` skrypt utworzy rejestr ACR w podanej grupie zasobów, jeśli jeszcze nie istnieje; jego nazwa musi być globalnie unikalna. Dla ACR skrypt nadaje dedykowanej Managed Identity rolę `AcrPull`; Docker Hub używa publicznego pulla albo podanych poświadczeń. `ACR_RESOURCE_GROUP` (`-AcrResourceGroup`) domyślnie przyjmuje wartość `RESOURCE_GROUP` (`-ResourceGroup`).
 
 #### Budowanie i publikowanie na Docker Hub przez GitHub Actions
-Workflow `.github/workflows/dockerhub-publish.yml` uruchamia się ręcznie przez `workflow_dispatch`; push do `main` ani utworzenie tagu nie uruchamia go automatycznie. Po ręcznym uruchomieniu buduje obraz z `Dockerfile` i publikuje go na Docker Hub. Dodaj w ustawieniach repozytorium GitHub sekrety `DOCKERHUB_USERNAME` oraz `DOCKERHUB_TOKEN` (token Docker Hub z prawem zapisu). Publikowane tagi zależą od refa wybranego podczas uruchomienia: na domyślnej gałęzi powstają `latest` i SHA commita, a dla refa `v*` także tag wersji. Obraz budowany jest dla `linux/amd64`, zgodnie z hostowanym środowiskiem Azure Container Apps.
+Workflow `.github/workflows/dockerhub-publish.yml` uruchamia się ręcznie przez `workflow_dispatch`; push do `main` ani utworzenie tagu nie uruchamia go automatycznie. Po ręcznym uruchomieniu buduje obraz z `Dockerfile` i publikuje go na Docker Hub. Dodaj w ustawieniach repozytorium GitHub sekrety `DOCKERHUB_USERNAME` oraz `DOCKERHUB_TOKEN` (token Docker Hub z prawem zapisu). Publikowane tagi obejmują wartość z pliku `VERSION` (oraz etykietę `org.opencontainers.image.version`), a w zależności od refa wybranego podczas uruchomienia powstają również `latest` i SHA commita na domyślnej gałęzi oraz tag wersji dla refa `v*`. Skrypty `scripts/deploy-azure.sh` i `scripts/deploy-azure.ps1` w trybie `build-image` także używają pliku `VERSION` jako domyślnej wartości `IMAGE_TAG` (gdy parametr nie został podany). Obraz budowany jest dla `linux/amd64`, zgodnie z hostowanym środowiskiem Azure Container Apps.
 
 Po publikacji można uruchomić skrypt wdrożeniowy bez checkoutu projektu, podając jedynie opublikowany obraz oraz wymagane parametry Azure. Do publicznego repozytorium Docker Hub nie potrzeba credentiali. Dla prywatnego repozytorium ustaw `DOCKERHUB_USERNAME` i `DOCKERHUB_TOKEN` w środowisku uruchomienia skryptu albo użyj parametrów PowerShell `-DockerHubUsername` i `-DockerHubToken`; token nie jest wypisywany przez skrypt. Skrypt nadal potrzebuje Azure CLI (`az`) i zalogowanej subskrypcji.
 
@@ -610,7 +610,8 @@ Skrypt wspiera również tryb nieinteraktywny przez zmienne środowiskowe (np. `
 W repozytorium znajduje się gotowy plik [`docker-compose.yml`](docker-compose.yml) (przystosowany pod Coolify oraz samodzielny `docker compose`), który używa `Dockerfile`, montuje trwały wolumen `/data` dla plików `.bin` (`TMPDIR=/data`) i uruchamia aplikację w trybie `Production` bez wymogu Azure Table Storage.
 
 ```bash
-docker build -t whitelist-api:latest .
+APP_VERSION=$(tr -d '[:space:]' < VERSION)
+docker build --build-arg "APP_VERSION=${APP_VERSION}" -t "whitelist-api:${APP_VERSION}" -t whitelist-api:latest .
 CLIENT_API_KEY=$(openssl rand -hex 32)
-docker run -p 8080:8080 -e CLIENT_QUOTAS="${CLIENT_API_KEY}:1000" whitelist-api:latest
+docker run -p 8080:8080 -e CLIENT_QUOTAS="${CLIENT_API_KEY}:1000" "whitelist-api:${APP_VERSION}"
 ```
